@@ -28,7 +28,7 @@ set -e
 RUN="$(mktemp -d "$PWD/kernel-trace-XXXXXX")"
 export DEEPEP_TRACE_RECORDER_ENABLE=1
 # 可选：在创建 Buffer 前指定本机输出目录和时间参数
-# export DEEPEP_TRACE_DIR=/path/to/deepep-logs
+# export DEEPEP_TRACE_DIR=/dockerdata/.trmt/deepep/
 # export DEEPEP_TRACE_POLL_INTERVAL_MS=2
 # export DEEPEP_TRACE_TIMEOUT_MS=10000
 python -u benchmarks/clos/bench_v1_bandwidth.py \
@@ -43,7 +43,7 @@ ls -lh "${DEEPEP_TRACE_DIR:-/dockerdata/.trmt/deepep}"/trmt-deepep-trace-*.txt
 生产日志写入 `DEEPEP_TRACE_DIR` 指定的本机可写目录，未设置或为空时使用 `/dockerdata/.trmt/deepep/`。请在创建 Buffer 前设置目录，可以使用相对路径或指向目标目录的符号链接。采集开关仍由 `DEEPEP_TRACE_RECORDER_ENABLE` 控制。文件前缀、容量和文件数固定，文件名为 `trmt-deepep-trace-<commId>-<busId>-<序号>.txt`，其中：
 
 - `commId` 是随机无符号 64 位通信组 ID 的十进制表示，文件名中不补前导零。EP rank 0 在 Buffer 初始化时调用 `secrets.randbits(64)` 生成该 ID，并通过 all-gather 同步。日志中的 `comm_id` 为同一 ID 的 JSON 整数。
-- `busId` 是当前主机的 CANN 物理设备编号，和日志中的整数 `bus_id` 一致，各连接类型都直接使用该值。采集器通过 `aclrtGetPhyDevIdByUserDevId` 将 ACL 用户设备编号转换为物理设备编号。运行时缺少该符号时，使用 `aclrtGetPhyDevIdByLogicDevId`。例如 ACL 用户设备 `0` 映射到物理设备 `3` 时，日志记录 `bus_id=3`。同一通信组内，如果两个 rank 的 `busId` 相同，应使用不同的输出目录以区分文件名。无法取得物理设备编号或 CANN 设备 UUID 时，采集器会报告警告并跳过该设备。[CANN 设备标识接口](https://github.com/hicann/runtime/blob/master/docs/zh/api_ref/04_device_management.md#aclrtgetphydevidbyuserdevid)
+- `busId` 是当前主机的 CANN 物理设备编号，和日志中的整数 `bus_id` 一致，各连接类型都直接使用该值。采集器通过 `aclrtGetPhyDevIdByUserDevId` 将 ACL 用户设备编号转换为物理设备编号。运行时缺少该符号时，使用 `aclrtGetPhyDevIdByLogicDevId`。例如 ACL 用户设备 `0` 映射到物理设备 `3` 时，日志记录 `bus_id=3`。同一通信组内，如果两个 rank 的 `busId` 相同，应使用不同的输出目录以区分文件名。无法取得物理设备编号或 CANN 设备 UUID 时，采集器会报告警告并跳过该设备。
 - 序号为 `0–7`，同一 `(commId, busId)` 固定有八个文件。单文件上限为 1 GB（1,000,000,000 字节），按 UTF-8 整行统计，包含换行符。下一行将超限时，先切换到 `(i+1) % 8` 并截断目标文件，再写入该行。每组每卡的日志内容合计最多 8 GB；单组八卡最多 64 GB。
 
 **启动时，采集器按 CANN 设备 UUID 和物理设备编号获取设备锁。** 采集器持锁扫描所选目录的 `owner-v2` 归属标记，清理设备 UUID、物理设备编号、`busId` 均匹配的旧通信组普通日志文件及归属标记。该规则也适用于通信组 ID 为 32 个小写十六进制字符的 `owner-v2` 标记。历史 `busId` 与当前物理设备编号不同的文件、旧版归属标记及对应日志、无归属日志均保留。锁文件可用只读方式打开，采集器由持锁进程正常销毁时会显式解锁。需要保留的日志请在同一设备重跑前移出该目录。
@@ -78,16 +78,11 @@ ls -lh "${DEEPEP_TRACE_DIR:-/dockerdata/.trmt/deepep}"/trmt-deepep-trace-*.txt
 
 超时只有 Host 已成功提交这一事实。此时 `start_time`、`end_time`、`elapsed_ns`、`start_tick` 和 `end_tick` 都是 `null`，槽位继续等待设备写入。超时由达到阈值后的后台扫描观察，业务线程无需等待。生产文件只包含 `type=1/2`，时钟校准仍用于内部换算。
 
-长格式完成记录（`op=2`）：
+以下为同一次调用的两条完成记录（`type=2`），依次为短格式和长格式。
 
-```json
-{"type":2,"gid":1,"op":2,"op_count":0,"dispatch_count":0,"ep_size":4,"bus_id":3,"rank":0,"nvl_rank":0,"hidden_size":6144,"num_experts":256,"num_sms":32,"num_tokens":2048,"topk":8,"pid":1864,"stream":187651357453200,"comm_id":16619284372657870125,"launch_time":"2026-11-12 15:29:04.967346","start_time":"2026-11-12 15:29:04.967558","end_time":"2026-11-12 15:29:04.967564","elapsed_ns":6000,"start_tick":120000,"end_tick":126000}
-```
-
-短格式超时记录（`op=0`）：
-
-```json
-{"type":1,"gid":2,"op":0,"op_count":0,"dispatch_count":1,"bus_id":3,"rank":0,"nvl_rank":0,"num_sms":32,"pid":1864,"stream":187651357453200,"comm_id":16619284372657870125,"launch_time":"2026-11-12 15:29:05.010000","start_time":null,"end_time":null,"elapsed_ns":null,"start_tick":null,"end_tick":null}
+```jsonl
+{"type":2,"gid":1,"op":0,"op_count":0,"dispatch_count":0,"bus_id":4,"rank":0,"nvl_rank":0,"num_sms":32,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.970262","start_time":"2026-11-30 09:59:19.970178","end_time":"2026-11-30 09:59:19.970206","elapsed_ns":27144,"start_tick":157389185381595,"end_tick":157389185408739}
+{"type":2,"gid":2,"op":2,"op_count":0,"dispatch_count":0,"ep_size":4,"bus_id":4,"rank":0,"nvl_rank":0,"hidden_size":2816,"num_experts":256,"num_sms":32,"num_tokens":4096,"topk":8,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.971219","start_time":"2026-11-30 09:59:19.971132","end_time":"2026-11-30 09:59:19.971668","elapsed_ns":536148,"start_tick":157389186335094,"end_tick":157389186871242}
 ```
 
 ## 时间含义
@@ -104,7 +99,7 @@ $$
 O=(W_a-M_a)+M_0-C_0,\qquad W(C)\approx C+O
 $$
 
-`start_ns` 和 `end_ns` 为上述参考墙钟。`elapsed_ns = end_tick - start_tick` 独立于墙钟偏移。跨 AIV 取极值的前提是各核 GetSystemCycle 共享计时基准；设备验收需与独立 profiler 对照。校准窗口宽度与设备速率漂移都会影响跨时钟比较，launch 到 start 的差值用于参考，不能作为精确排队时延。
+`start_ns` 和 `end_ns` 为上述参考墙钟。`elapsed_ns = end_tick - start_tick` 独立于墙钟偏移。跨 AIV 取极值的前提是各核 GetSystemCycle 共享计时基准；设备验收需与独立 profiler 对照。校准窗口宽度与设备速率漂移都会影响跨时钟比较，Host 与 Device 的时钟换算存在偏差，`start_time` 可能早于 `launch_time`。单个 kernel 的耗时以 `elapsed_ns` 为准。
 
 ## 上报和资源
 
