@@ -1602,6 +1602,10 @@ def test_npu_metadata_acceptance(tmp_path, corruption):
         validate_npu_metadata(tmp_path, manifests, args)
 
 
+def multinode_result_directory(directory, node):
+    return directory / ("node0" if node == 0 else f"peer_node{node}")
+
+
 def validate_production_trace(directory, manifests, args):
     """Validate file ownership, schema, timing, and per-rank completeness of production trace logs."""
     from collections import defaultdict
@@ -1609,6 +1613,13 @@ def validate_production_trace(directory, manifests, args):
     import re
 
     api_version = getattr(args, "api_version", "v2")
+    nnodes = getattr(args, "nnodes", 1)
+    if not 1 <= nnodes <= args.ep_size or args.ep_size % nnodes:
+        raise ValueError("invalid production trace node count")
+    ranks_per_node = args.ep_size // nnodes
+    trace_dirs = (
+        [directory] if nnodes == 1 else [multinode_result_directory(directory, node) / "trace" for node in range(nnodes)]
+    )
     ranks = set(range(args.ep_size))
     if len(manifests) != args.ep_size or {m.get("rank") for m in manifests} != ranks:
         raise ValueError("invalid production trace manifest ranks")
@@ -1636,16 +1647,19 @@ def validate_production_trace(directory, manifests, args):
 
     file_pattern = re.compile(rf"trmt-deepep-trace-{comm_id}-(0|[1-9][0-9]*)-([0-7])\.txt")
     files = {}
-    for path in directory.glob("trmt-deepep-trace-*.txt"):
-        match = file_pattern.fullmatch(path.name)
-        if not match or not path.is_file() or path.is_symlink() or path.stat().st_size > 1_000_000_000:
-            raise ValueError(f"invalid production trace file: {path.name}")
-        bus_id, index = map(int, match.groups())
-        if bus_id >= 1 << 31:
-            raise ValueError(f"invalid production trace bus ID: {path.name}")
-        files.setdefault(bus_id, {})[index] = path
-    if len(files) != args.ep_size or any(set(ring) != set(range(8)) for ring in files.values()):
-        raise ValueError("production trace must contain eight files per rank")
+    for node, trace_dir in enumerate(trace_dirs):
+        node_files = {}
+        for path in trace_dir.glob("trmt-deepep-trace-*.txt"):
+            match = file_pattern.fullmatch(path.name)
+            if not match or not path.is_file() or path.is_symlink() or path.stat().st_size > 1_000_000_000:
+                raise ValueError(f"invalid production trace file: {path}")
+            bus_id, index = map(int, match.groups())
+            if bus_id >= 1 << 31:
+                raise ValueError(f"invalid production trace bus ID: {path}")
+            node_files.setdefault(bus_id, {})[index] = path
+        if len(node_files) != ranks_per_node or any(set(ring) != set(range(8)) for ring in node_files.values()):
+            raise ValueError(f"{trace_dir}: production trace must contain eight files per rank")
+        files.update(((node, bus_id), ring) for bus_id, ring in node_files.items())
 
     wall_time_format = "%Y-%m-%d %H:%M:%S.%f"
     wall_time_pattern = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}")
@@ -1678,12 +1692,14 @@ def validate_production_trace(directory, manifests, args):
     seen = {}
     clock_offsets = {}
     completed = {rank: defaultdict(list) for rank in ranks}
-    for bus_id, ring in files.items():
+    for (node, bus_id), ring in files.items():
+        rank_start = node * ranks_per_node
+        device = (node, bus_id)
         for index in range(8):
             path = ring[index]
             with path.open(encoding="utf-8") as log:
                 for number, line in enumerate(log, 1):
-                    location = f"{path.name}:{number}"
+                    location = f"{path}:{number}"
                     try:
                         row = json.loads(line)
                     except ValueError as error:
@@ -1700,7 +1716,7 @@ def validate_production_trace(directory, manifests, args):
                         raise ValueError(f"{location}: invalid production trace shape metadata")
 
                     limits = {
-                        "gid": (1, (1 << 63) - 1), "rank": (0, args.ep_size - 1),
+                        "gid": (1, (1 << 63) - 1), "rank": (rank_start, rank_start + ranks_per_node - 1),
                         "comm_id": (comm_id, comm_id),
                         "bus_id": (bus_id, bus_id), "pid": (1, (1 << 63) - 1), "nvl_rank": (0, 15),
                         "num_sms": (1, 64), "stream": (0, (1 << 64) - 1),
@@ -1715,7 +1731,7 @@ def validate_production_trace(directory, manifests, args):
                     rank, gid = row["rank"], row["gid"]
                     if row["pid"] != by_rank[rank]["pid"] or row["nvl_rank"] != rank % 16:
                         raise ValueError(f"{location}: production trace identity mismatch")
-                    if by_bus.setdefault(bus_id, rank) != rank or bus_by_rank.setdefault(rank, bus_id) != bus_id:
+                    if by_bus.setdefault(device, rank) != rank or bus_by_rank.setdefault(rank, device) != device:
                         raise ValueError(f"{location}: production trace bus/rank mismatch")
                     wall_time(row["launch_time"], location)
                     if kind == 1:
@@ -1780,16 +1796,18 @@ def validate_production_trace(directory, manifests, args):
                     )
 
     summary = re.compile(r"DeepEP trace recorder device [0-9]+: incomplete=([0-9]+) dropped=([0-9]+)")
-    with (directory.parent / "run.log").open(encoding="utf-8", errors="replace") as log:
-        for line in log:
-            match = summary.search(line)
-            if (match and any(int(value) for value in match.groups())) or any(
-                message in line for message in (
-                    "KernelTrace logging unavailable:", "KernelTrace logging failed:",
-                    "DeepEP trace recorder unavailable:", "DeepEP kernel trace disabled:",
-                )
-            ):
-                raise ValueError(f"production trace logger reported failure: {line.strip()}")
+    for trace_dir in trace_dirs:
+        log_path = trace_dir.parent / "run.log"
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                match = summary.search(line)
+                if (match and any(int(value) for value in match.groups())) or any(
+                    message in line for message in (
+                        "KernelTrace logging unavailable:", "KernelTrace logging failed:",
+                        "DeepEP trace recorder unavailable:", "DeepEP kernel trace disabled:",
+                    )
+                ):
+                    raise ValueError(f"{log_path}: production trace logger reported failure: {line.strip()}")
 
 
 @pytest.mark.parametrize(
@@ -1816,6 +1834,9 @@ def validate_production_trace(directory, manifests, args):
         ("v2", "missing_shape_metadata", "shape metadata"),
         ("v2", "wrong_combine_association", "dispatch_count"),
         ("v2", "dropped", "logger reported failure"),
+        ("v2", "multinode", None),
+        ("v2", "wrong_node", "invalid production trace rank"),
+        ("v2", "peer_dropped", "peer_node1.*logger reported failure"),
         # Exercise the V1 fused combine path with and without malformed records.
         ("v1", "no_timeout", None),
         ("v1", "default_both_aiv", None),
@@ -1834,12 +1855,15 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
         reduce_aiv, logged_reduce_aiv = 0, logged_aiv
     else:
         reduce_aiv = logged_reduce_aiv = 64
+    nnodes = 2 if corruption in ("multinode", "wrong_node", "peer_dropped") else 1
     args = SimpleNamespace(
         ep_size=2, num_tokens=128, hidden=6144, num_topk=8, experts_per_rank=32, warmup=1, windows=2, iterations=1,
         aiv=0 if corruption == "default_both_aiv" else logged_aiv, reduce_aiv=reduce_aiv, api_version=api_version,
+        nnodes=nnodes,
     )
-    directory = tmp_path / "trace"
-    directory.mkdir()
+    trace_dirs = [tmp_path / "trace"] if nnodes == 1 else [tmp_path / "node0/trace", tmp_path / "peer_node1/trace"]
+    for trace_dir in trace_dirs:
+        trace_dir.mkdir(parents=True)
     comm_id = (1 << 64) - 1
     manifests = [
         dict(rank=rank, api_version=api_version, pid=100 + rank, precision_passed=True, trace_mode="production",
@@ -1847,13 +1871,16 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
         for rank in range(args.ep_size)
     ]
     per_kind = 1 + args.warmup + args.windows * args.iterations
+    ranks_per_node = args.ep_size // nnodes
     for rank, manifest in enumerate(manifests):
-        bus_id = 4 + rank
+        node = rank // ranks_per_node
+        trace_dir = trace_dirs[1 - node if corruption == "wrong_node" else node]
+        bus_id = 4 + rank % ranks_per_node
         if corruption == "encoded_bus_id":
             bus_id += 1 << 31
         stem = f"trmt-deepep-trace-{comm_id}-{bus_id}-"
         for index in range(8):
-            (directory / f"{stem}{index}.txt").touch()
+            (trace_dir / f"{stem}{index}.txt").touch()
         rows, op_counts = [], {}
 
         def record(op, dispatch_count):
@@ -1918,16 +1945,18 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
                 next(row for row in rows if row["op"] == 2)["topk"] = None
             elif corruption == "wrong_combine_association":
                 next(row for row in rows if row["op"] == combine_op)["dispatch_count"] = 1
-        (directory / f"{stem}0.txt").write_text(
+        (trace_dir / f"{stem}0.txt").write_text(
             "".join(json.dumps(row) + "\n" for row in reversed(rows)), encoding="utf-8"
         )
         if corruption != "no_timeout":
-            (directory / f"{stem}7.txt").write_text(json.dumps(timeout) + "\n", encoding="utf-8")
+            (trace_dir / f"{stem}7.txt").write_text(json.dumps(timeout) + "\n", encoding="utf-8")
 
-    (tmp_path / "run.log").write_text(
-        "DeepEP trace recorder device 1: incomplete=0 dropped=1\n" if corruption == "dropped" else "",
-        encoding="utf-8",
-    )
+    for node, trace_dir in enumerate(trace_dirs):
+        dropped = corruption == "dropped" or (corruption == "peer_dropped" and node == 1)
+        (trace_dir.parent / "run.log").write_text(
+            "DeepEP trace recorder device 1: incomplete=0 dropped=1\n" if dropped else "", encoding="utf-8"
+        )
+    directory = trace_dirs[0] if nnodes == 1 else tmp_path
     if message is None:
         validate_production_trace(directory, list(reversed(manifests)), args)
     else:
@@ -2123,9 +2152,19 @@ def npu_worker(args):
     validate_v1_trace_options(args)
     rank = int(os.environ["RANK"])
     assert int(os.environ["WORLD_SIZE"]) == args.ep_size
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    if args.nnodes > 1:
+        local_size = args.ep_size // args.nnodes
+        if (
+            int(os.environ.get("LOCAL_WORLD_SIZE", 0)) != local_size
+            or not 0 <= local_rank < local_size
+            or rank != args.node_rank * local_size + local_rank
+        ):
+            raise ValueError("torchrun rank layout does not match the trace test configuration")
     torch.set_num_threads(1)
-    torch.npu.set_device(args.first_device + rank)
-    dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=300))
+    torch.npu.set_device(args.first_device + local_rank)
+    group_timeout = args.rendezvous_timeout if args.nnodes > 1 else 300
+    dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=group_timeout))
     configure_npu_reference(args)
     routes = [golden._make_topk_idx(peer, args) for peer in range(args.ep_size)]
     source = golden._make_dispatch_x(rank, args)
@@ -2397,6 +2436,13 @@ def npu_parser():
     )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--nnodes", type=int, choices=range(1, 33), default=1, metavar="N")
+    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument("--master-addr", help="reachable node 0 address for multi-node acceptance")
+    parser.add_argument("--master-port", type=int, default=29500, help="coordinator port; torchrun uses port + 1")
+    parser.add_argument("--run-id", help="same unique suite name on every node")
+    parser.add_argument("--rendezvous-timeout", type=int, default=300)
+    parser.add_argument("--collection-timeout", type=int, default=600)
     for name, default in dict(
         ep_size=4,
         first_device=0,
@@ -2464,10 +2510,30 @@ def validate_v1_trace_options(args):
         raise ValueError("--api-version v1 requires ordinary production acceptance without diagnostics or probes")
 
 
+def validate_npu_topology(args):
+    import re
+
+    if not 0 <= args.node_rank < args.nnodes:
+        raise ValueError("--node-rank must be in [0, nnodes)")
+    if args.nnodes == 1:
+        return
+    if args.diagnostic:
+        raise ValueError("multi-node trace tests require ordinary production acceptance")
+    if args.ep_size % args.nnodes or not 1 <= args.ep_size // args.nnodes <= 16:
+        raise ValueError("--nnodes must divide --ep-size with 1..16 local ranks")
+    if not args.master_addr or not args.master_addr.strip():
+        raise ValueError("multi-node trace tests require --master-addr")
+    if not args.run_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
+        raise ValueError("multi-node trace tests require the same valid --run-id on every node")
+    if not 1 <= args.master_port <= 65534 or min(args.rendezvous_timeout, args.collection_timeout) <= 0:
+        raise ValueError("--master-port must be in [1, 65534] and timeouts must be positive")
+
+
 def run_npu_acceptance(args):
     args._created_output = False
     try:
         validate_v1_trace_options(args)
+        validate_npu_topology(args)
         if args.diagnostic_timing and not args.diagnostic:
             raise ValueError("--diagnostic-timing requires --diagnostic")
         if args.paired_baselines and not args.diagnostic:
@@ -2503,8 +2569,7 @@ def run_npu_acceptance(args):
         raise
 
 
-def npu_run_trial(args, destination, mode, diagnostic=False):
-    destination.mkdir()
+def launch_npu_trial(args, destination, mode, diagnostic=False, *, trial_name=None):
     env = os.environ.copy()
     for key in (
         "PYTHONPATH",
@@ -2526,13 +2591,22 @@ def npu_run_trial(args, destination, mode, diagnostic=False):
                 env["DEEPEP_TRACE_DIAGNOSTIC_TIMING"] = "1" if args.diagnostic_timing else "0"
         else:
             env["DEEPEP_TRACE_DIR"] = str(destination / "trace")
-    command = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nnodes=1",
-        f"--nproc-per-node={args.ep_size}",
+    command = [sys.executable, "-m", "torch.distributed.run"]
+    if args.nnodes == 1:
+        command += ["--standalone", "--nnodes=1"]
+    else:
+        command += [
+            "--max-restarts=0",
+            f"--nnodes={args.nnodes}",
+            f"--node-rank={args.node_rank}",
+            "--rdzv-backend=static",
+            f"--rdzv-id={args.run_id}_{trial_name}",
+            f"--master-addr={args.master_addr}",
+            f"--master-port={args.master_port + 1}",
+            f"--rdzv-conf=timeout={args.rendezvous_timeout}",
+        ]
+    command += [
+        f"--nproc-per-node={args.ep_size // args.nnodes}",
         str(Path(__file__).resolve()),
         "--worker",
         "--output",
@@ -2558,12 +2632,20 @@ def npu_run_trial(args, destination, mode, diagnostic=False):
     print(f"RUN {destination.name}", flush=True)
     with (destination / "run.log").open("w") as log:
         run_npu_process(command, destination, env, log, args.timeout)
-    manifests = [json.loads((destination / f"rank{rank}.json").read_text()) for rank in range(args.ep_size)]
-    values = {
+
+
+def npu_trial_values(args, manifests):
+    return {
         op: statistics.median(max(m["timings_ns"][op][w] for m in manifests) for w in range(args.windows))
         for op in PERF_OPS
     }
-    return manifests, values
+
+
+def npu_run_trial(args, destination, mode, diagnostic=False):
+    destination.mkdir()
+    launch_npu_trial(args, destination, mode, diagnostic)
+    manifests = [json.loads((destination / f"rank{rank}.json").read_text()) for rank in range(args.ep_size)]
+    return manifests, npu_trial_values(args, manifests)
 
 
 def validate_diagnostic_trial(destination, manifests, args, mode):
@@ -3240,10 +3322,92 @@ def _run_npu_diagnostic(args):
     return True  # Diagnostic success means valid evidence, never a <1% claim.
 
 
+def collect_npu_trace_trial(args, destination, mode, peer):
+    from stage_metrics import file_identity
+
+    local = multinode_result_directory(destination, 0) if args.node_rank == 0 else destination
+    local.mkdir(parents=True)
+    peer.settimeout(args.rendezvous_timeout)
+    peer.require_both(f"{destination.name}/ready")
+    peer.settimeout(args.timeout + args.collection_timeout)
+    error, artifacts = None, []
+    try:
+        launch_npu_trial(args, local, mode, trial_name=destination.name)
+        local_size = args.ep_size // args.nnodes
+        start = args.node_rank * local_size
+        paths = [local / "run.log", *(local / f"rank{r}.json" for r in range(start, start + local_size))]
+        trace = sorted(local.rglob("trmt-deepep-trace-*.txt"))
+        if any(local.rglob("kernel-*.jsonl")) or any(p.parent != local / "trace" for p in trace):
+            raise ValueError("unexpected trace output in the production trial")
+        for path in paths + trace:
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f"missing or invalid trial artifact: {path}")
+            if args.node_rank != 0:
+                identity = file_identity(path)
+                artifacts.append(
+                    dict(relative=path.relative_to(local).as_posix(), size=identity["size"], sha256=identity["sha256"])
+                )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    peer.require_both(f"{destination.name}/completed", error)
+    peer.collect(destination, artifacts, args.collection_timeout)
+
+
+def multinode_trial_manifests(args, destination, mode):
+    local_size = args.ep_size // args.nnodes
+    manifests = []
+    for rank in range(args.ep_size):
+        path = multinode_result_directory(destination, rank // local_size) / f"rank{rank}.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            type(manifest.get("rank")) is not int or manifest["rank"] != rank
+            or manifest.get("api_version") != args.api_version
+            or manifest.get("precision_passed") is not True
+            or manifest.get("trace_mode") != mode
+            or manifest.get("trace_ring_active") is not (mode == "production")
+        ):
+            raise ValueError(f"invalid worker result: {path}")
+        manifests.append(manifest)
+    return manifests
+
+
+def npu_production_trial(args, destination, enabled, peer):
+    mode = "production" if enabled else "off"
+    if peer is not None:
+        collect_npu_trace_trial(args, destination, mode, peer)
+        peer.settimeout(args.collection_timeout)
+    values, error = None, None
+    try:
+        if args.node_rank == 0:
+            if peer is None:
+                manifests, values = npu_run_trial(args, destination, mode)
+                trace = destination / "trace"
+            else:
+                manifests = multinode_trial_manifests(args, destination, mode)
+                values = npu_trial_values(args, manifests)
+                trace = destination
+            if any(destination.rglob("kernel-*.jsonl")):
+                raise AssertionError("production acceptance unexpectedly produced developer logs")
+            if enabled:
+                validate_production_trace(trace, manifests, args)
+            elif any(m["trace_ring_active"] for m in manifests) or any(destination.rglob("trmt-deepep-trace-*.txt")):
+                raise AssertionError("trace-off run unexpectedly enabled collection")
+    except Exception as exc:
+        if peer is None:
+            raise
+        error = f"{type(exc).__name__}: {exc}"
+    if peer is not None:
+        peer.require_both(f"{destination.name}/validated", error)
+    return values
+
+
 def _run_npu_acceptance(args):
     if args.pairs < 6 or args.windows < 1 or args.iterations < 32 or args.warmup < 1:
         raise ValueError("require pairs>=6, windows>=1, iterations>=32, warmup>=1")
     args.output = args.output.resolve()
+    if args.nnodes > 1:
+        args.output.mkdir(parents=True, exist_ok=True)
+        args.output /= f"node{args.node_rank}"
     args.output.mkdir(parents=True, exist_ok=False)
     args._created_output = True
     trace_timing_env = {
@@ -3252,20 +3416,50 @@ def _run_npu_acceptance(args):
     }
     config = dict(vars(args), trace_timing_env=trace_timing_env)
     (args.output / "config.json").write_text(json.dumps(config, default=str, indent=2))
+    peer = None
+    try:
+        if args.nnodes > 1:
+            clos_dir = str(ROOT / "benchmarks/clos")
+            if clos_dir not in sys.path:
+                sys.path.insert(0, clos_dir)
+            from bandwidth_multinode import PeerGroup
+            from stage_metrics import file_identity
+
+            peer = PeerGroup.connect(
+                args.master_addr, args.master_port, args.node_rank, args.rendezvous_timeout, args.nnodes
+            )
+            peer.settimeout(args.rendezvous_timeout)
+            contract = {k: v for k, v in config.items() if k not in ("node_rank", "first_device", "output")}
+            source_files = (
+                Path(__file__),
+                ROOT / "tests/clos/common.py",
+                ROOT / "benchmarks/clos/route_workloads.py",
+                ROOT / "benchmarks/clos/bandwidth_multinode.py",
+            )
+            contract["source_sha256"] = [file_identity(path)["sha256"] for path in source_files]
+            if any(other != contract for other in peer.exchange_all("trace_config", contract)):
+                raise ValueError("multi-node trace test configuration or source differs between nodes")
+        passed = run_npu_acceptance_pairs(args, peer)
+        if peer is not None:
+            passed = peer.exchange_all("trace_acceptance", passed)[0]
+        return passed
+    finally:
+        if peer is not None:
+            peer.close()
+
+
+def run_npu_acceptance_pairs(args, peer):
     runs = []
     for pair in range(args.pairs):
         # Fresh processes avoid inherited native singleton/env state; counterbalance thermal/order effects.
         for enabled in (False, True) if pair % 2 == 0 else (True, False):
             destination = args.output / f"pair{pair:02d}_{'on' if enabled else 'off'}"
-            manifests, values = npu_run_trial(args, destination, "production" if enabled else "off")
-            if any(destination.rglob("kernel-*.jsonl")):
-                raise AssertionError("production acceptance unexpectedly produced developer logs")
-            if enabled:
-                validate_production_trace(destination / "trace", manifests, args)
-            elif any(m["trace_ring_active"] for m in manifests) or any(destination.rglob("trmt-deepep-trace-*.txt")):
-                raise AssertionError("trace-off run unexpectedly enabled collection")
-            runs.append(dict(pair=pair, enabled=enabled, ns_per_api=values))
-            (args.output / "runs.json").write_text(json.dumps(runs, indent=2))
+            values = npu_production_trial(args, destination, enabled, peer)
+            if args.node_rank == 0:
+                runs.append(dict(pair=pair, enabled=enabled, ns_per_api=values))
+                (args.output / "runs.json").write_text(json.dumps(runs, indent=2))
+    if args.node_rank != 0:
+        return None
     results = {
         op: overhead_result(
             [r["ns_per_api"][op] for r in runs if not r["enabled"]],
@@ -3326,6 +3520,116 @@ def test_npu_controller_pairs_and_report(tmp_path, monkeypatch, api_version):
     assert report["passed"] and set(report["operations"]) == set(PERF_OPS)
     for result in report["operations"].values():
         assert result["median_percent"] == pytest.approx(-1)
+
+
+@pytest.mark.parametrize("api_version", ("v1", "v2"))
+def test_multinode_npu_controller_collects_rank_results(tmp_path, monkeypatch, api_version):
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/clos"))
+    from bandwidth_multinode import Peer, PeerGroup
+
+    class Connection:
+        def __init__(self, incoming, outgoing):
+            self.incoming = incoming
+            self.outgoing = outgoing
+            self.pending = b""
+            self.timeout = 10
+
+        def recv(self, size):
+            if not self.pending:
+                self.pending = self.incoming.get(timeout=self.timeout)
+            result, self.pending = self.pending[:size], self.pending[size:]
+            return result
+
+        def sendall(self, data):
+            self.outgoing.put(data)
+
+        def gettimeout(self):
+            return self.timeout
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def close(self):
+            self.outgoing.put(b"")
+
+    queues = [Queue(), Queue()]
+
+    def connect(cls, address, port, node_rank, timeout, nnodes):
+        remote = 1 - node_rank
+        connection = Connection(queues[node_rank], queues[remote])
+        return cls({remote: Peer(connection, node_rank, timeout)}, node_rank, nnodes)
+
+    monkeypatch.setattr(PeerGroup, "connect", classmethod(connect))
+    output = tmp_path / "ab"
+    cli = [
+        "--npu", "--api-version", api_version, "--ep-size", "4", "--nnodes", "2",
+        "--master-addr", "127.0.0.1", "--master-port", "29500", "--run-id", "trace-cpu-test",
+        "--iterations", "32", "--timeout", "10", "--rendezvous-timeout", "10",
+        "--collection-timeout", "10", "--output", str(output),
+    ]
+    args_by_node = [npu_parser().parse_args([*cli, "--node-rank", str(node)]) for node in range(2)]
+    order = [[], []]
+    checked = []
+    filename = "trmt-deepep-trace-1-0-0.txt"
+    by_rank = ([60, 60, 100], [50, 50, 50], [100, 60, 60], [60, 101, 60])
+
+    def launch(command, destination, env, log, timeout):
+        args = npu_parser().parse_args(command[command.index("--worker"):])
+        node = args.node_rank
+        enabled = env.get("DEEPEP_TRACE_RECORDER_ENABLE") == "1"
+        order[node].append(enabled)
+        trial_name = f"pair{(len(order[node]) - 1) // 2:02d}_{'on' if enabled else 'off'}"
+        assert {"--nnodes=2", f"--node-rank={node}", "--nproc-per-node=2"} <= set(command)
+        assert f"--rdzv-id=trace-cpu-test_{trial_name}" in command
+        assert "--master-port=29501" in command
+        assert "--standalone" not in command
+        assert args.api_version == api_version and args.nnodes == 2
+        trial = output / f"node{node}" / trial_name
+        assert destination == (trial if node else trial / "node0")
+        log.write(f"worker node {node}\n")
+        if enabled:
+            trace = destination / "trace"
+            assert env["DEEPEP_TRACE_DIR"] == str(trace)
+            trace.mkdir()
+            (trace / filename).write_text(f"node {node}\n")
+        else:
+            assert "DEEPEP_TRACE_DIR" not in env
+        for rank in range(node * 2, (node + 1) * 2):
+            timings = [value - 2 * enabled for value in by_rank[rank]]
+            manifest = dict(
+                rank=rank, api_version=api_version, precision_passed=True,
+                trace_mode="production" if enabled else "off", trace_ring_active=enabled,
+                timings_ns={op: timings for op in PERF_OPS},
+            )
+            (destination / f"rank{rank}.json").write_text(json.dumps(manifest))
+
+    def check_trace(destination, manifests, args):
+        assert args.node_rank == 0
+        assert sorted(row["rank"] for row in manifests) == list(range(4))
+        for node, node_dir in enumerate((destination / "node0", destination / "peer_node1")):
+            assert (node_dir / "trace" / filename).read_text() == f"node {node}\n"
+            assert (node_dir / "run.log").read_text() == f"worker node {node}\n"
+        checked.append(destination.name)
+
+    monkeypatch.setattr(sys.modules[__name__], "run_npu_process", launch)
+    monkeypatch.setattr(sys.modules[__name__], "validate_production_trace", check_trace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(run_npu_acceptance, args) for args in args_by_node]
+        assert [job.result(timeout=30) for job in jobs] == [True, True]
+
+    assert order == [[False, True, True, False] * 3] * 2
+    assert checked == [f"pair{pair:02d}_on" for pair in range(6)]
+    coordinator = output / "node0"
+    runs = json.loads((coordinator / "runs.json").read_text())
+    for run in runs:
+        assert run["ns_per_api"] == {op: 98 if run["enabled"] else 100 for op in PERF_OPS}
+    report = json.loads((coordinator / "acceptance.json").read_text())
+    assert report["passed"]
+    assert all(result["median_percent"] == pytest.approx(-2) for result in report["operations"].values())
+    assert not (output / "node1" / "acceptance.json").exists()
 
 
 @pytest.mark.parametrize("option", ("--diagnostic", "--host-dispatch-timing"))

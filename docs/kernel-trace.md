@@ -184,7 +184,23 @@ python -u tests/runtime/test_kernel_trace.py --npu --api-version v1 \
     --output "$PWD/kernel_trace_acceptance_$(date +%Y%m%d_%H%M%S)"
 ```
 
-输出目录必须尚不存在。`--api-version` 默认为 `v2`，开发诊断沿用 V2。也可设置 `DEEPEP_RUN_TRACE_NPU=1` 后通过 pytest 运行 `test_npu_metadata_and_overhead`，该入口使用默认 V2 配置。普通 pytest 默认跳过实机测试。
+单机的输出目录必须尚不存在。`--api-version` 默认为 `v2`，开发诊断使用单机 V2。也可设置 `DEEPEP_RUN_TRACE_NPU=1` 后通过 pytest 运行 `test_npu_metadata_and_overhead`，该入口使用默认 V2 配置。普通 pytest 默认跳过实机测试。
+
+**双机 EP32 日志开销验收。** 两台 Global Clos UDMA 服务器各用 16 张卡，在仓库根目录分别运行。`NODE_RANK` 各设为 `0` 和 `1`，`MASTER_ADDR` 都填节点 0 的可达地址，`--run-id` 两台一致。
+
+```bash
+NODE_RANK=0
+MASTER_ADDR=192.0.2.10
+
+python -u tests/runtime/test_kernel_trace.py --npu \
+    --ep-size 32 --nnodes 2 --node-rank "$NODE_RANK" \
+    --master-addr "$MASTER_ADDR" --run-id ep32_trace_01 \
+    --num-tokens 2048 --hidden 6144 --num-topk 8 --experts-per-rank 32 \
+    --aiv 32 \
+    --output ./kernel_trace_ep32_01
+```
+
+默认测 V2。测 V1 时两台都加 `--api-version v1`。默认使用节点 0 的 `29500` 和 `29501` 端口。每次运行使用新的输出目录，汇总报告在节点 0 的 `./kernel_trace_ep32_01/node0/`。
 
 此用例固定 BF16、随机路由、expand=0、无 bias，不清理 L2。依次覆盖 fresh dispatch、cached dispatch、无 weight 和带 weight 的 combine。V1 fresh 将 `get_dispatch_layout()` 计入 API 耗时，V1 combine 使用同一个 `--aiv` 配置。weight 是 combine 的 topk_weights 输入，未增加 bias。精度用独立 CPU reference 检查，发生在计时之前。
 
@@ -206,7 +222,7 @@ $$
 
 这是指定 shape 和运行环境的稳态验收，不是所有训练负载的开销保证，也不保证 bootstrap 区间消除系统性频率/负载漂移。波动较大时可增加 `--pairs 12 --windows 5 --iterations 500` 并保持机器空闲。初始化校准与最后日志排空另存耗时，不被宣称满足稳态的 1% 阈值。expand=1、多 Buffer、不同拓扑和 Graph 不在这个实机入口的验收范围内。
 
-产物如下：
+单机产物如下：
 
 - `acceptance.json`：总结果、四种操作的开销、区间及 PASS/FAIL/INCONCLUSIVE；异常时保存失败原因。
 - `config.json`、`runs.json`：配置（含轮询和超时的环境变量值）、各对 A/B 的汇总原始值。
