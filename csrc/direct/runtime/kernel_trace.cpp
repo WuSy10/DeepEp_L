@@ -25,6 +25,7 @@ namespace ascend_deepep::trace {
 namespace {
 constexpr size_t kSlotBytes = platform::kMaxNumAiv * kCoreBytes;
 constexpr int64_t kNsPerMs = 1'000'000;
+constexpr int32_t kTraceSyncTimeoutMs = 2000;
 constexpr std::array<std::string_view, KernelOpCounters::kCount> kRecorderKernelNames{
     "notify_dispatch_kernel", "cached_notify_dispatch_kernel", "direct_dispatch_udma_kernel",
     "cached_notify_combine_kernel", "direct_combine_udma_kernel", "direct_combine_udma_comm_kernel",
@@ -494,7 +495,7 @@ void KernelTrace::Synchronize()
     aclrtContext previous{};
     Check(aclrtGetCurrentContext(&previous), "get context");
     Check(aclrtSetCurrentContext(context_), "select trace context");
-    const auto status = aclrtSynchronizeDevice();
+    const auto status = aclrtSynchronizeDeviceWithTimeout(kTraceSyncTimeoutMs);
     const auto restored = aclrtSetCurrentContext(previous);
     Check(status, "drain trace device");
     Check(restored, "restore trace context");
@@ -621,7 +622,8 @@ KernelTrace::~KernelTrace()
     const bool have_previous = aclrtGetCurrentContext(&previous) == ACL_SUCCESS;
     const bool current = have_previous && previous == context_;
     const bool selected = current || aclrtSetCurrentContext(context_) == ACL_SUCCESS;
-    const bool safe = !device_accessed_ || (selected && aclrtSynchronizeDevice() == ACL_SUCCESS);
+    const bool safe = !device_accessed_ ||
+        (selected && aclrtSynchronizeDeviceWithTimeout(kTraceSyncTimeoutMs) == ACL_SUCCESS);
     // If pending writes cannot be ruled out, leave the mapping to process teardown.
     if (safe && selected && (!mapped_ || aclrtHostUnregister(host_) == ACL_SUCCESS)) {
         if (host_) aclrtFreeHost(host_);

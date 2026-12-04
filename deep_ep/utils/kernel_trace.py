@@ -262,7 +262,11 @@ class KernelTrace:
             if group_references == 1:
                 try:
                     if not synchronized:
-                        entry["source"].synchronize()
+                        cls._drain(entry)
+                        try:
+                            entry["source"].synchronize()
+                        except Exception as error:
+                            _warn_trace(f"KernelTrace device synchronization failed during close: {error}")
                 finally:
                     cls._drain(entry)
         finally:
@@ -277,7 +281,12 @@ class KernelTrace:
         try:
             try:
                 if not synchronized:
-                    entry["source"].synchronize()
+                    if entry["recorder"] is not None:
+                        cls._drain(entry)
+                    try:
+                        entry["source"].synchronize()
+                    except Exception as error:
+                        _warn_trace(f"KernelTrace device synchronization failed during close: {error}")
             finally:
                 cls._drain(entry, closing=True)
         finally:

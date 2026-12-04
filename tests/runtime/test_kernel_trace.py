@@ -83,6 +83,96 @@ def test_python_monitor_shared_source_and_shutdown(tmp_path, monkeypatch):
     assert not worker.is_alive()
 
 
+@pytest.mark.parametrize("close_kind", ["last-group", "last-source", "shutdown"])
+def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, close_kind):
+    from types import SimpleNamespace
+
+    module = load_trace_module()
+    monitor = module.KernelTrace
+    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+    events = []
+
+    class Recorder:
+        bus_id = 8
+
+        def __init__(self):
+            self.files = {}
+
+        def attach(self, comm_id):
+            self.files[comm_id] = (tmp_path / f"{comm_id}.jsonl").open("wb")
+
+        def detach(self, comm_id):
+            events.append(("detach", comm_id))
+            self.files.pop(comm_id).close()
+
+        def write(self, batches):
+            for comm_id, payload in batches:
+                events.append(("write", comm_id, payload))
+                self.files[comm_id].write(payload)
+                self.files[comm_id].flush()
+
+    class Source:
+        identity = 1
+        poll_interval_ms = 60_000
+
+        def __init__(self):
+            self.pending = [("1", b'{"gid":1}\n')]
+
+        def calibration(self):
+            return {"device": 0}
+
+        def synchronize(self):
+            events.append(("sync",))
+            self.pending.append(("1", b'{"gid":3}\n'))
+            raise RuntimeError("device synchronization timed out")
+
+        def drain_production_batches(self, bus_id, closing=False):
+            assert bus_id == recorder.bus_id
+            events.append(("drain", closing))
+            batches, self.pending = self.pending, []
+            return batches
+
+    recorder, source = Recorder(), Source()
+    monkeypatch.setattr(module._TraceRecorder, "open", lambda *args: recorder)
+    native = SimpleNamespace(get_kernel_trace=lambda: source)
+    closing_source = close_kind != "last-group"
+    try:
+        assert monitor.attach(native, "1") == source.identity
+        if not closing_source:
+            assert monitor.attach(native, "2") == source.identity
+        with monitor._lock:
+            monitor._drain(monitor._sources[source.identity])
+            source.pending.append(("1", b'{"gid":2}\n'))
+
+        with pytest.warns(RuntimeWarning, match="device synchronization timed out"):
+            if close_kind == "shutdown":
+                monitor.shutdown()
+            else:
+                monitor.detach(source.identity, "1")
+
+        assert events == [
+            ("drain", False),
+            ("write", "1", b'{"gid":1}\n'),
+            ("drain", False),
+            ("write", "1", b'{"gid":2}\n'),
+            ("sync",),
+            ("drain", closing_source),
+            ("write", "1", b'{"gid":3}\n'),
+            ("detach", "1"),
+        ]
+        assert [json.loads(line)["gid"] for line in (tmp_path / "1.jsonl").read_text().splitlines()] == [1, 2, 3]
+        if closing_source:
+            assert source.identity not in monitor._sources
+            assert not recorder.files
+        else:
+            assert monitor._sources[source.identity]["groups"] == {"2": 1}
+            assert set(recorder.files) == {"2"}
+    finally:
+        for comm_id in tuple(recorder.files):
+            monitor.detach(source.identity, comm_id, synchronized=True)
+        monitor.shutdown()
+
+
 @pytest.mark.parametrize("target", [1, 2], ids=["current-source", "next-source"])
 def test_production_poll_defers_reentrant_detach(monkeypatch, target):
     from types import SimpleNamespace
@@ -367,20 +457,30 @@ using aclError=int;
 using aclrtStream=void*;
 using aclrtContext=void*;
 constexpr int ACL_SUCCESS=0, ACL_HOST_REGISTER_MAPPED=1;
+inline int mock_free_host_calls=0, mock_unregister_calls=0;
+inline int mock_sync_calls=0, mock_timed_sync_calls=0, mock_sync_timeout_ms=0;
+inline bool mock_sync_fails=false;
 inline int aclrtGetCurrentContext(void** p){*p=(void*)1;return 0;}
 inline int aclrtSetCurrentContext(void*){return 0;}
 inline int aclrtGetDevice(int* p){*p=0;return 0;}
 inline int aclrtMallocHost(void** p,size_t n){*p=calloc(1,n);return !*p;}
-inline int aclrtFreeHost(void* p){free(p);return 0;}
+inline int aclrtFreeHost(void* p){++mock_free_host_calls;free(p);return 0;}
 inline int aclrtHostRegister(void* p,size_t,int,void** q){*q=p;return 0;}
-inline int aclrtHostUnregister(void*){return 0;}
+inline int aclrtHostUnregister(void*){++mock_unregister_calls;return 0;}
 inline int aclrtCreateStream(void** p){*p=(void*)1;return 0;}
 inline int aclrtDestroyStream(void*){return 0;}
 inline int aclrtSynchronizeStream(void*){return 0;}
-inline int aclrtSynchronizeDevice(){return 0;}
+inline int aclrtSynchronizeDevice(){++mock_sync_calls;return 0;}
+inline int aclrtSynchronizeDeviceWithTimeout(int32_t timeout_ms)
+{
+    ++mock_timed_sync_calls;
+    mock_sync_timeout_ms = timeout_ms;
+    return mock_sync_fails ? 1 : ACL_SUCCESS;
+}
 """)
     source = tmp_path / "test.cpp"
     source.write_text(r"""
+#include "acl/acl.h"
 #include "runtime/kernel_trace.h"
 #include "common/kernel_trace_layout.h"
 #include <cassert>
@@ -613,11 +713,32 @@ int main(){
         setenv("DEEPEP_TRACE_SLOTS", invalid, 1);
         assert(!KernelTrace::Open());
     }
+    unsetenv("DEEPEP_TRACE_SLOTS");
+    for (bool cleanup_succeeds : {false, true}) {
+        sink=KernelTrace::Open(); assert(sink);
+        const int timed_sync_calls = mock_timed_sync_calls;
+        const int sync_calls = mock_sync_calls;
+        const int free_calls = mock_free_host_calls;
+        const int unregister_calls = mock_unregister_calls;
+        mock_sync_fails = true;
+        bool sync_failed = false;
+        try { sink->Synchronize(); }
+        catch (const std::runtime_error&) { sync_failed = true; }
+        assert(sync_failed && mock_timed_sync_calls == timed_sync_calls + 1);
+        assert(mock_sync_timeout_ms == 2000);
+
+        mock_sync_fails = !cleanup_succeeds;
+        sink.reset();
+        assert(mock_timed_sync_calls == timed_sync_calls + 2 && mock_sync_calls == sync_calls);
+        assert(mock_sync_timeout_ms == 2000);
+        assert(mock_unregister_calls == unregister_calls + cleanup_succeeds);
+        assert(mock_free_host_calls == free_calls + cleanup_succeeds);
+    }
     TraceRecord encoded{"end", "dispatch", "kernel", {{"large", 9223372036854775807LL}},
         {{"escaped", "quote\"\\\n\t"}}};
     std::cout << EncodeTraceRecords({encoded});
 }
-""")
+""", encoding="utf-8")
     binary = tmp_path / "test"
     subprocess.run(
         [
