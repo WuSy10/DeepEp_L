@@ -1676,7 +1676,7 @@ def validate_production_trace(directory, manifests, args):
     local_epoch = datetime(1970, 1, 1, 8)
     device_fields = {"start_time", "end_time", "elapsed_ns", "start_tick", "end_tick"}
     metadata_fields = {
-        "gid", "op", "op_count", "dispatch_count", "bus_id", "rank", "nvl_rank", "num_sms",
+        "gid", "op", "op_count", "dispatch_count", "bus_id", "rank", "num_sms",
         "pid", "stream", "comm_id", "launch_time",
     }
     common_fields = metadata_fields | device_fields | {"type"}
@@ -1718,7 +1718,7 @@ def validate_production_trace(directory, manifests, args):
                     limits = {
                         "gid": (1, (1 << 63) - 1), "rank": (rank_start, rank_start + ranks_per_node - 1),
                         "comm_id": (comm_id, comm_id),
-                        "bus_id": (bus_id, bus_id), "pid": (1, (1 << 63) - 1), "nvl_rank": (0, 15),
+                        "bus_id": (bus_id, bus_id), "pid": (1, (1 << 63) - 1),
                         "num_sms": (1, 64), "stream": (0, (1 << 64) - 1),
                         "op_count": (0, (1 << 63) - 1), "dispatch_count": (0, (1 << 63) - 1),
                     }
@@ -1729,7 +1729,7 @@ def validate_production_trace(directory, manifests, args):
                     if row["num_sms"] != expected_aiv:
                         raise ValueError(f"{location}: op {op} num_sms={row['num_sms']}, expected {expected_aiv}")
                     rank, gid = row["rank"], row["gid"]
-                    if row["pid"] != by_rank[rank]["pid"] or row["nvl_rank"] != rank % 16:
+                    if row["pid"] != by_rank[rank]["pid"]:
                         raise ValueError(f"{location}: production trace identity mismatch")
                     if by_bus.setdefault(device, rank) != rank or bus_by_rank.setdefault(rank, device) != device:
                         raise ValueError(f"{location}: production trace bus/rank mismatch")
@@ -1888,7 +1888,7 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
             op_counts[op] = count + 1
             row = dict(
                 type=2, gid=2 * len(rows) + 1, op=op, op_count=count, dispatch_count=dispatch_count,
-                bus_id=bus_id, rank=rank, nvl_rank=rank % 16, num_sms=logged_reduce_aiv if op == 6 else logged_aiv,
+                bus_id=bus_id, rank=rank, num_sms=logged_reduce_aiv if op == 6 else logged_aiv,
                 pid=manifest["pid"], stream=1 << 63, comm_id=comm_id, launch_time="2026-11-12 15:29:04.967346",
                 start_time="2026-11-12 15:29:04.967558" if rank == 0 else "2026-11-12 15:29:04.967560",
                 end_time="2026-11-12 15:29:04.967564" if rank == 0 else "2026-11-12 15:29:04.967566",

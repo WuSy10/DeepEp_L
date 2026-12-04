@@ -61,15 +61,15 @@ ls -lh "${DEEPEP_TRACE_DIR:-/dockerdata/.trmt/deepep}"/trmt-deepep-trace-*.txt
 
 文件扩展名为 `.txt`，内容是 UTF-8 JSONL。每行对应一次采样后的完成或超时观测。记录格式由 `op` 决定，同一 kernel 的 `type=1` 和 `type=2` 具有相同的字段集合。
 
-- 长格式（`op=2,4,5,7,8,9`）输出下表全部 23 个字段。
-- 短格式（`op=0,1,3,6`）省略 `ep_size`、`hidden_size`、`num_experts`、`num_tokens`、`topk` 这 5 个键，输出其余 18 个字段。
+- 长格式（`op=2,4,5,7,8,9`）输出下表全部 22 个字段。
+- 短格式（`op=0,1,3,6`）省略 `ep_size`、`hidden_size`、`num_experts`、`num_tokens`、`topk` 这 5 个键，输出其余 17 个字段。
 
 | 字段 | 含义 |
 | --- | --- |
 | `type` | `2` 表示所有参与 AIV 的完成序号已匹配。`1` 表示 Host 的 kernel 启动封装正常返回后，达到超时阈值仍未收齐完成序号。每个 `gid` 至多报告一次超时，之后完成仍可输出同一 `gid` 的 `type=2`。 |
 | `gid`、`op`、`op_count` | Host 为有效票据分配的进程内序号（从 1 开始）、上表固定 kernel 编号，以及本 rank 在当前通信组中同名 kernel 的启动计数（从 0 开始）。 |
 | `dispatch_count` | Python dispatch 调用计数，从 0 开始。fresh 与 cached 各按一次调用计数，同一次调用的 notify 与 dispatch 保持一致。combine 使用 handle 关联的原始 fresh dispatch 计数；不可取得时为 `null`。 |
-| `bus_id`、`rank`、`nvl_rank` | CANN 物理设备编号、EP 组内 rank、按约定计算的 `rank % 16`。 |
+| `bus_id`、`rank` | CANN 物理设备编号、EP 组内 rank。 |
 | `num_sms` | 实际参与的 AIV 数。 |
 | `ep_size`、`hidden_size`、`num_experts`、`num_tokens`、`topk` | 仅长格式。分别为 EP 组大小、API 输入特征维度、专家数、原始路由 tensor 行数及 top-k。缺少相应元数据时字段值可为 `null`。 |
 | `pid`、`stream`、`comm_id` | 进程号、启动时的本地 ACL 流句柄（无符号整数）、随机无符号 64 位通信组 ID（JSON 整数）。 |
@@ -81,8 +81,8 @@ ls -lh "${DEEPEP_TRACE_DIR:-/dockerdata/.trmt/deepep}"/trmt-deepep-trace-*.txt
 以下为同一次调用的两条完成记录（`type=2`），依次为短格式和长格式。
 
 ```jsonl
-{"type":2,"gid":1,"op":0,"op_count":0,"dispatch_count":0,"bus_id":4,"rank":0,"nvl_rank":0,"num_sms":32,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.970262","start_time":"2026-11-30 09:59:19.970178","end_time":"2026-11-30 09:59:19.970206","elapsed_ns":27144,"start_tick":157389185381595,"end_tick":157389185408739}
-{"type":2,"gid":2,"op":2,"op_count":0,"dispatch_count":0,"ep_size":4,"bus_id":4,"rank":0,"nvl_rank":0,"hidden_size":2816,"num_experts":256,"num_sms":32,"num_tokens":4096,"topk":8,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.971219","start_time":"2026-11-30 09:59:19.971132","end_time":"2026-11-30 09:59:19.971668","elapsed_ns":536148,"start_tick":157389186335094,"end_tick":157389186871242}
+{"type":2,"gid":1,"op":0,"op_count":0,"dispatch_count":0,"bus_id":4,"rank":0,"num_sms":32,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.970262","start_time":"2026-11-30 09:59:19.970178","end_time":"2026-11-30 09:59:19.970206","elapsed_ns":27144,"start_tick":157389185381595,"end_tick":157389185408739}
+{"type":2,"gid":2,"op":2,"op_count":0,"dispatch_count":0,"ep_size":4,"bus_id":4,"rank":0,"hidden_size":2816,"num_experts":256,"num_sms":32,"num_tokens":4096,"topk":8,"pid":117,"stream":187651428151400,"comm_id":2717172868911859237,"launch_time":"2026-11-30 09:59:19.971219","start_time":"2026-11-30 09:59:19.971132","end_time":"2026-11-30 09:59:19.971668","elapsed_ns":536148,"start_tick":157389186335094,"end_tick":157389186871242}
 ```
 
 ## 时间含义

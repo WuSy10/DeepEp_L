@@ -169,9 +169,7 @@ void AppendProductionRecord(std::string& jsonl, const TraceRecord& record, std::
     number("dispatch_count", value("dispatch_count"));
     if (!short_format) number("ep_size", value("ep_size"));
     number("bus_id", bus_id);
-    const auto rank = value("rank");
-    number("rank", rank);
-    number("nvl_rank", rank ? std::optional<int64_t>{*rank % 16} : std::nullopt);
+    number("rank", value("rank"));
     if (!short_format) {
         number("hidden_size", value("hidden_size"));
         number("num_experts", value("num_experts"));
