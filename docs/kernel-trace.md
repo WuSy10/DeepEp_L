@@ -137,7 +137,7 @@ Direct V2 的 `intranode_combine` 耗时对应 native 提交入口 `_intranode_c
 
 ### API 统计输出
 
-统计写入 `<TRMT_LOG_PATH>/buffer.log`，每行依次是汇总时间、API 名称、调用次数和平均 Host 耗时（ns）。正常退出时，后台线程会尝试写出尚未输出的统计。
+统计写入 `<TRMT_LOG_PATH>/buffer.log`，每行依次是汇总时间、API 名称、调用次数和平均 Host 耗时（ns）。
 
 ```text
 2026-12-05 17:30:00.123, intranode_dispatch, 100, 42500
@@ -145,6 +145,8 @@ Direct V2 的 `intranode_combine` 耗时对应 native 提交入口 `_intranode_c
 
 例如，`100` 表示该进程在本统计周期内有 100 次该接口调用正常返回，`42500` 是这 100 次调用的平均 Host 耗时。Device 上异步执行的 kernel 起止时间可从 Kernel Trace 查到。
 
-`buffer.log` 的轮转阈值为 100 MiB，最多保留 5 份编号备份。采集器启动时，在日志目录的上一级向 `deepep.config.json` 追加一条 JSONL，记录 `deepep_version` 和 `timestamp`。
+`buffer.log` 的轮转阈值为 100 MiB，最多保留 5 份编号备份。后台线程启动时尝试向日志目录上一级的 `deepep.config.json` 追加一条 JSONL，记录 `deepep_version` 和 `timestamp`。锁被占用或写入失败时跳过这条版本记录，API 调用统计继续运行。
 
-业务线程把样本追加到容量为 100000 的队列，后台线程每秒汇总一次。队列满时淘汰最旧的样本。Linux 上的文件写入由子进程执行，日志写入失败时会停用统计，业务调用继续运行。关闭时只等待有限时间，尚未写出的样本可能随进程退出而丢失。
+业务线程把样本追加到容量为 100000 的队列。队列满时丢弃新样本。单个后台线程每秒汇总一次，按配置周期写盘。获取日志文件锁最多等待 5 秒，锁超时或日志写入失败时停用 API 统计。
+
+正常退出时尝试写出剩余记录，最多等待后台线程 1 秒。文件 I/O 卡住或进程被强制终止时，尚未写出的记录可能丢失。

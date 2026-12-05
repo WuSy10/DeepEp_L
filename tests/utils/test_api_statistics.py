@@ -202,27 +202,68 @@ def test_config_is_ndjson_with_one_entry_per_initialization(
     assert not config.with_suffix(".json.tmp").exists()
 
 
-def test_config_write_failure_does_not_break_records(tmp_path, statistics_factory):
-    blocked = tmp_path / "blocked"
-    blocked.write_text("not a directory", encoding="utf-8")
+def test_config_write_failure_does_not_break_records(
+    statistics_factory, monkeypatch
+):
+    def fail_config(_log_path):
+        raise OSError("config unavailable")
 
-    with pytest.warns(RuntimeWarning):
-        statistics = statistics_factory(log_path=blocked / "log")
-        statistics.record("get_dispatch_layout", 13)
-        statistics.stop()
+    monkeypatch.setattr(api_statistics_module, "_write_config", fail_config)
+    statistics = statistics_factory()
+    statistics.record("get_dispatch_layout", 13)
+    statistics.stop()
 
-    assert not statistics.log_path.exists()
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("get_dispatch_layout", 1, 13)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("writer", "argument", "name"),
+    [
+        (api_statistics_module._write_config, "log_path", "config"),
+        (api_statistics_module._write_log, "path", "log"),
+    ],
+)
+def test_write_lock_wait_has_timeout(tmp_path, monkeypatch, writer, argument, name):
+    def blocked_flock(*_args):
+        raise BlockingIOError
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        SimpleNamespace(
+            LOCK_EX=1,
+            LOCK_UN=2,
+            LOCK_NB=4,
+            flock=blocked_flock,
+        ),
+    )
+    monkeypatch.setattr(
+        api_statistics_module, "_LOCK_WRITE_TIMEOUT_SECONDS", 0.02
+    )
+    monkeypatch.setattr(api_statistics_module, "_LOCK_POLL_INTERVAL_SECONDS", 0.001)
+    arguments = {argument: tmp_path / "log"}
+    if name == "log":
+        arguments["text"] = "line\n"
+    else:
+        arguments[argument] = tmp_path / "log"
+
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match=rf"{name} lock timed out"):
+        writer(**arguments)
+    assert time.monotonic() - start < 0.5
 
 
 def test_config_write_does_not_block_initialization(statistics_factory, monkeypatch):
     config_started = threading.Event()
     release_config = threading.Event()
 
-    def blocked_config(_self):
+    def blocked_config(_log_path):
         config_started.set()
         release_config.wait(5)
 
-    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
+    monkeypatch.setattr(api_statistics_module, "_write_config", blocked_config)
 
     start = time.monotonic()
     statistics = statistics_factory()
@@ -233,21 +274,25 @@ def test_config_write_does_not_block_initialization(statistics_factory, monkeypa
     statistics.stop()
 
 
-def test_pending_records_are_bounded(statistics_factory, monkeypatch):
+def test_pending_records_are_bounded_and_excess_is_discarded(
+    statistics_factory, monkeypatch
+):
     config_started = threading.Event()
     release_config = threading.Event()
 
-    def blocked_config(_self):
+    def blocked_config(_log_path):
         config_started.set()
         release_config.wait(5)
 
-    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
+    monkeypatch.setattr(api_statistics_module, "_write_config", blocked_config)
     monkeypatch.setattr(api_statistics_module, "_MAX_PENDING_RECORDS", 3)
     statistics = statistics_factory()
     assert config_started.wait(0.5)
 
     for _ in range(100):
         statistics.record("intranode_dispatch", 7)
+    assert len(statistics._pending) == 3
+
     release_config.set()
     statistics.stop()
 
@@ -256,57 +301,160 @@ def test_pending_records_are_bounded(statistics_factory, monkeypatch):
     ]
 
 
-def test_stuck_child_process_is_not_closed():
-    class StubbornProcess:
-        def __init__(self):
-            self.closed = False
+def test_blocked_log_write_bounds_queue_and_stop_wait(
+    statistics_factory, monkeypatch
+):
+    writer_started = threading.Event()
+    release_writer = threading.Event()
+    original_write_log = api_statistics_module._write_log
 
-        def is_alive(self):
-            return True
+    def blocked_write(path, text, stop=None):
+        writer_started.set()
+        release_writer.wait(5)
+        return original_write_log(path, text, stop)
 
-        def close(self):
-            self.closed = True
+    monkeypatch.setattr(api_statistics_module, "_MAX_PENDING_RECORDS", 3)
+    monkeypatch.setattr(api_statistics_module, "_write_log", blocked_write)
+    monkeypatch.setattr(api_statistics_module, "_THREAD_JOIN_TIMEOUT_SECONDS", 0.05)
+    statistics = statistics_factory(interval="1")
+    statistics.record("intranode_dispatch", 7)
+    assert writer_started.wait(2)
 
-    process = StubbornProcess()
-    with pytest.warns(RuntimeWarning, match="still alive after kill"):
-        api_statistics_module._close_write_process(process, "log")
+    for _ in range(100):
+        statistics.record("intranode_dispatch", 7)
+    assert len(statistics._pending) == 3
 
-    assert not process.closed
+    start = time.monotonic()
+    statistics.stop()
+    assert time.monotonic() - start < 0.5
+
+    release_writer.set()
+    statistics._thread.join(2)
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("intranode_dispatch", 1, 7),
+        ("intranode_dispatch", 3, 7),
+    ]
+
+
+def test_log_write_failure_disables_statistics(statistics_factory, monkeypatch):
+    original_write_log = api_statistics_module._write_log
+    attempts = 0
+
+    def fail_once(path, text, stop=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary disk failure")
+        return original_write_log(path, text, stop)
+
+    monkeypatch.setattr(api_statistics_module, "_write_log", fail_once)
+    statistics = statistics_factory(interval="1")
+    statistics.record("intranode_dispatch", 11)
+
+    deadline = time.monotonic() + 2
+    while attempts == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    statistics.stop()
+
+    assert attempts == 1
+    assert statistics.enabled is False
+    assert not (statistics.log_path / "buffer.log").exists()
+
+
+def test_warnings_as_errors_do_not_escape_statistics(tmp_path):
+    code = """
+import sys
+import types
+import warnings
+
+warnings.simplefilter('error', RuntimeWarning)
+sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, LOCK_NB=4, flock=lambda *args: None)
+from deep_ep.utils.api_statistics import ApiStatistics
+
+statistics = ApiStatistics()
+statistics.record('intranode_dispatch', 7)
+statistics.stop()
+assert statistics.enabled is False
+"""
+    environment = dict(os.environ)
+    environment["TRMT_LOG_PATH"] = str(tmp_path / "log")
+    environment["TRMT_LOG_ENABLE"] = "true"
+    subprocess.run([sys.executable, "-W", "error", "-c", code], env=environment, check=True)
+
+
+def test_statistics_does_not_spawn_writer_processes(tmp_path):
+    script = tmp_path / "training.py"
+    marker = tmp_path / "entrypoint.txt"
+    script.write_text(
+        """
+import multiprocessing
+import os
+import sys
+import types
+from pathlib import Path
+
+marker = Path(os.environ["ENTRY_MARKER"])
+with marker.open("a", encoding="utf-8") as stream:
+    stream.write("entry\\n")
+
+
+def forbidden_get_context(*args, **kwargs):
+    with marker.open("a", encoding="utf-8") as stream:
+        stream.write("spawn\\n")
+    raise AssertionError("writer process creation is forbidden")
+
+
+multiprocessing.get_context = forbidden_get_context
+sys.modules["fcntl"] = types.SimpleNamespace(
+    LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None
+)
+from deep_ep.utils import api_statistics as module
+
+if hasattr(module, "os_name"):
+    module.os_name = "posix"
+statistics = module.ApiStatistics()
+statistics.record("intranode_dispatch", 7)
+statistics.stop()
+assert marker.read_text(encoding="utf-8").splitlines() == ["entry"]
+""",
+        encoding="utf-8",
+    )
+    project_root = Path(__file__).resolve().parents[2]
+    environment = dict(os.environ)
+    environment["ENTRY_MARKER"] = str(marker)
+    environment["TRMT_LOG_PATH"] = str(tmp_path / "log")
+    environment["TRMT_LOG_ENABLE"] = "true"
+    environment["PYTHONPATH"] = str(project_root)
+    subprocess.run(
+        [sys.executable, str(script)],
+        cwd=project_root,
+        env=environment,
+        check=True,
+    )
 
 
 def test_stop_does_not_wait_indefinitely_for_writer(
     statistics_factory, monkeypatch
 ):
     writer_started = threading.Event()
-    config_started = threading.Event()
     release_writer = threading.Event()
-    release_config = threading.Event()
 
     def blocked_writer(_self):
         writer_started.set()
         release_writer.wait(5)
 
-    def blocked_config(_self):
-        config_started.set()
-        release_config.wait(5)
-
     monkeypatch.setattr(ApiStatistics, "_run", blocked_writer)
-    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
     monkeypatch.setattr(api_statistics_module, "_THREAD_JOIN_TIMEOUT_SECONDS", 0.05)
     statistics = statistics_factory()
     assert writer_started.wait(0.5)
-    assert config_started.wait(0.5)
 
-    with pytest.warns(RuntimeWarning, match="did not stop before timeout"):
-        start = time.monotonic()
-        statistics.stop()
-        assert time.monotonic() - start < 0.5
+    start = time.monotonic()
+    statistics.stop()
+    assert time.monotonic() - start < 0.5
 
     release_writer.set()
-    release_config.set()
-    for thread in (statistics._thread, statistics._config_thread):
-        if thread is not None:
-            thread.join()
+    if statistics._thread is not None:
+        statistics._thread.join()
 
 
 def test_rotation_keeps_five_numbered_backups(statistics_factory):
