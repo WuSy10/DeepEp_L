@@ -95,6 +95,49 @@ def test_python_monitor_shared_source_and_shutdown(tmp_path, monkeypatch):
     assert not worker.is_alive()
 
 
+def test_shutdown_skips_cleanup_while_poller_holds_lock(monkeypatch):
+    module = load_trace_module()
+    monitor = module.KernelTrace
+    entered = threading.Event()
+    release = threading.Event()
+    sources = {1: object()}
+    closed = []
+
+    def block_while_holding_lock():
+        with monitor._lock:
+            entered.set()
+            release.wait(timeout=5)
+
+    def close_source(identity, entry):
+        closed.append((identity, entry))
+        del monitor._sources[identity]
+
+    worker = threading.Thread(target=block_while_holding_lock, daemon=True)
+    monkeypatch.setattr(module, "_TRACE_THREAD_JOIN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(monitor, "_thread", worker)
+    monkeypatch.setattr(monitor, "_sources", sources.copy())
+    monkeypatch.setattr(monitor, "_close_source", close_source)
+    worker.start()
+    try:
+        assert entered.wait(timeout=2)
+        with pytest.warns(RuntimeWarning, match="polling thread shutdown timed out"):
+            monitor.shutdown()
+        assert monitor._stop.is_set()
+        assert worker.is_alive()
+        assert monitor._thread is worker
+        assert monitor._sources == sources
+        assert not closed
+    finally:
+        release.set()
+        worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    monitor.shutdown()
+    assert closed == list(sources.items())
+    assert not monitor._sources
+    assert monitor._thread is None
+
+
 @pytest.mark.parametrize("close_kind", ["last-group", "last-source", "shutdown"])
 def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, close_kind):
     from types import SimpleNamespace

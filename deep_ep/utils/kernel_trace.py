@@ -21,6 +21,9 @@ import weakref
 import uuid
 
 
+_TRACE_THREAD_JOIN_TIMEOUT_S = 2.0
+
+
 def _recorder_enabled():
     return os.environ.get("DEEPEP_TRACE_RECORDER_ENABLE", "0") == "1"
 
@@ -316,7 +319,11 @@ class KernelTrace:
         cls._stop.set()
         thread = cls._thread
         if thread is not None:
-            thread.join()
+            thread.join(timeout=_TRACE_THREAD_JOIN_TIMEOUT_S)
+            if thread.is_alive():
+                # The poller may still hold the lock while writing logs.
+                _warn_trace("KernelTrace polling thread shutdown timed out")
+                return
         with cls._lock:
             for identity in cls._sources.copy():
                 with cls._defer_detaches():
