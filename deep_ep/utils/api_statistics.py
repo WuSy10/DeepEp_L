@@ -10,6 +10,7 @@ from pathlib import Path
 from re import compile
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter_ns
+from zoneinfo import ZoneInfo
 
 _DEFAULT_LOG_ENABLE = True
 _DEFAULT_LOG_PATH = Path("/dockerdata/.trmt/log")
@@ -40,6 +41,15 @@ def _int_env(name: str, default: int, minimum: int = 1) -> int:
 
 def _path_env(name: str, default: Path) -> Path:
     return Path(environ.get(name, str(default)))
+
+
+def _machine_now() -> datetime:
+    try:
+        with Path("/etc/localtime").open("rb") as stream:
+            timezone = ZoneInfo.from_file(stream)
+        return datetime.now(timezone).replace(tzinfo=None)
+    except (FileNotFoundError, OSError, ValueError):
+        return datetime.now()
 
 
 def _acquire_write_lock(
@@ -104,7 +114,7 @@ def _write_config(log_path: Path) -> None:
         package_version = "source"
     entry = {
         "deepep_version": package_version,
-        "timestamp": datetime.now().isoformat(timespec="microseconds"),
+        "timestamp": _machine_now().isoformat(timespec="microseconds"),
     }
     config = log_path.parent / "deepep.config.json"
     config.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +191,7 @@ class ApiStatistics:
     def _drain_cache_to_file(self) -> bool:
         if not self._cached_totals:
             return True
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        timestamp = _machine_now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         text = "".join(
             f"{timestamp}, {api_name}, {count}, {total_ns // count}\n"
             for api_name, (count, total_ns) in self._cached_totals.items()

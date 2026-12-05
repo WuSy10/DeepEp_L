@@ -1,6 +1,7 @@
 """CPU-only public-behavior tests for API statistics."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import json
 import os
 import re
@@ -179,6 +180,29 @@ else:
     environment["TRMT_LOG_PATH"] = str(tmp_path / "log")
     environment["TRMT_LOG_ENABLE"] = "true"
     subprocess.run([sys.executable, "-c", code], env=environment, check=True)
+
+
+def test_machine_now_ignores_process_timezone(monkeypatch):
+    machine_timezone = timezone(timedelta(hours=8))
+    utc_now = datetime(2026, 12, 5, 11, 14, 37, tzinfo=timezone.utc)
+
+    class FakeDateTime:
+        @classmethod
+        def now(cls, requested_timezone=None):
+            if requested_timezone is None:
+                return utc_now.replace(tzinfo=None)
+            return utc_now.astimezone(requested_timezone)
+
+    class FakeZoneInfo:
+        @staticmethod
+        def from_file(_stream):
+            return machine_timezone
+
+    monkeypatch.setattr(api_statistics_module, "datetime", FakeDateTime)
+    monkeypatch.setattr(api_statistics_module, "ZoneInfo", FakeZoneInfo)
+    monkeypatch.setattr(Path, "open", lambda *_args, **_kwargs: BytesIO())
+
+    assert api_statistics_module._machine_now() == datetime(2026, 12, 5, 19, 14, 37)
 
 
 def test_config_is_ndjson_with_one_entry_per_initialization(
