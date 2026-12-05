@@ -1,0 +1,355 @@
+"""CPU-only public-behavior tests for API statistics."""
+
+from datetime import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from deep_ep.utils import api_statistics as api_statistics_module
+from deep_ep.utils.api_statistics import ApiStatistics
+
+
+LOG_LINE = re.compile(
+    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}, "
+    r"(get_dispatch_layout|intranode_dispatch|intranode_combine|"
+    r"internode_dispatch|internode_combine|clean_low_latency_buffer|"
+    r"low_latency_dispatch|low_latency_combine), (\d+), (\d+)$"
+)
+
+
+@pytest.fixture
+def statistics_factory(tmp_path, monkeypatch):
+    created = []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None),
+    )
+
+    def create(*, log_path=None, interval="3600", enabled="true", console="false"):
+        directory = Path(log_path) if log_path is not None else tmp_path / "log"
+        monkeypatch.setenv("TRMT_LOG_PATH", str(directory))
+        monkeypatch.setenv("TRMT_LOG_ENABLE", enabled)
+        monkeypatch.setenv("TRMT_LOG_INTERVAL", interval)
+        monkeypatch.setenv("TRMT_LOG_CONSOLE_OUTPUT", console)
+        statistics = ApiStatistics()
+        created.append(statistics)
+        return statistics
+
+    yield create
+    for statistics in created:
+        statistics.stop()
+
+
+def read_rows(path):
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = LOG_LINE.fullmatch(line)
+        assert match, f"unexpected log line: {line!r}"
+        rows.append((match.group(1), int(match.group(2)), int(match.group(3))))
+    return rows
+
+
+def test_log_aggregates_count_and_average(statistics_factory):
+    statistics = statistics_factory()
+    statistics.record("intranode_dispatch", 10)
+    statistics.record("intranode_dispatch", 30)
+    statistics.record("intranode_combine", 20)
+
+    statistics.stop()
+
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("intranode_dispatch", 2, 20),
+        ("intranode_combine", 1, 20),
+    ]
+
+
+def test_stop_flushes_once_and_accepts_repeated_calls(statistics_factory):
+    statistics = statistics_factory()
+    statistics.record("get_dispatch_layout", 5)
+
+    statistics.stop()
+    statistics.stop()
+
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("get_dispatch_layout", 1, 5)
+    ]
+
+
+def test_periodic_flush_only_writes_called_apis(statistics_factory):
+    statistics = statistics_factory(interval="1")
+    statistics.record("low_latency_dispatch", 17)
+    log_path = statistics.log_path / "buffer.log"
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not log_path.exists():
+        time.sleep(0.02)
+
+    assert read_rows(log_path) == [("low_latency_dispatch", 1, 17)]
+
+
+def test_multiple_cache_batches_flush_as_one_interval(statistics_factory):
+    statistics = statistics_factory(interval="3")
+    log_path = statistics.log_path / "buffer.log"
+
+    statistics.record("intranode_dispatch", 10)
+    statistics.record("intranode_dispatch", 30)
+    time.sleep(1.2)
+    assert not log_path.exists()
+
+    statistics.record("intranode_dispatch", 20)
+    statistics.stop()
+
+    assert read_rows(log_path) == [("intranode_dispatch", 3, 20)]
+
+
+def test_multithreaded_records_are_not_lost(statistics_factory):
+    statistics = statistics_factory()
+    barrier = threading.Barrier(8)
+
+    def produce():
+        barrier.wait()
+        for _ in range(500):
+            statistics.record("internode_dispatch", 7)
+
+    threads = [threading.Thread(target=produce) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    statistics.stop()
+
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("internode_dispatch", 4000, 7)
+    ]
+
+
+def test_statistics_disabled_has_no_output(statistics_factory):
+    statistics = statistics_factory(enabled="false")
+    statistics.record("low_latency_combine", 10)
+    statistics.stop()
+
+    assert not statistics.log_path.exists()
+
+
+def test_record_native_preserves_return_value_when_statistics_fails(tmp_path):
+    code = """
+import sys
+import types
+sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None)
+from deep_ep.utils import api_statistics as module
+module.ApiStatistics.record = lambda *args: 1 / 0
+module.initialize_api_statistics()
+assert module.record_native('intranode_combine', lambda value: value + 1, 41) == 42
+"""
+    environment = dict(os.environ)
+    environment["TRMT_LOG_PATH"] = str(tmp_path / "log")
+    environment["TRMT_LOG_ENABLE"] = "true"
+    subprocess.run([sys.executable, "-c", code], env=environment, check=True)
+
+
+def test_record_native_preserves_business_exception(tmp_path):
+    code = """
+import sys
+import types
+sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None)
+from deep_ep.utils import api_statistics as module
+module.initialize_api_statistics()
+
+def fail():
+    raise ValueError('business failure')
+
+try:
+    module.record_native('internode_combine', fail)
+except ValueError as error:
+    assert str(error) == 'business failure'
+else:
+    raise AssertionError('business exception was swallowed')
+"""
+    environment = dict(os.environ)
+    environment["TRMT_LOG_PATH"] = str(tmp_path / "log")
+    environment["TRMT_LOG_ENABLE"] = "true"
+    subprocess.run([sys.executable, "-c", code], env=environment, check=True)
+
+
+def test_config_is_ndjson_with_one_entry_per_initialization(
+    tmp_path, statistics_factory
+):
+    first = statistics_factory(log_path=tmp_path / "log")
+    first.stop()
+    second = statistics_factory(log_path=tmp_path / "log")
+    second.stop()
+
+    config = tmp_path / "deepep.config.json"
+    lines = config.read_text(encoding="utf-8").splitlines()
+    entries = [json.loads(line) for line in lines]
+
+    assert len(entries) == 2
+    assert all(set(entry) == {"deepep_version", "timestamp"} for entry in entries)
+    assert all(isinstance(entry["deepep_version"], str) for entry in entries)
+    for entry in entries:
+        datetime.fromisoformat(entry["timestamp"])
+    assert config.with_suffix(".json.lock").exists()
+    assert not config.with_suffix(".json.tmp").exists()
+
+
+def test_config_write_failure_does_not_break_records(tmp_path, statistics_factory):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    with pytest.warns(RuntimeWarning):
+        statistics = statistics_factory(log_path=blocked / "log")
+        statistics.record("get_dispatch_layout", 13)
+        statistics.stop()
+
+    assert not statistics.log_path.exists()
+
+
+def test_config_write_does_not_block_initialization(statistics_factory, monkeypatch):
+    config_started = threading.Event()
+    release_config = threading.Event()
+
+    def blocked_config(_self):
+        config_started.set()
+        release_config.wait(5)
+
+    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
+
+    start = time.monotonic()
+    statistics = statistics_factory()
+    assert time.monotonic() - start < 0.5
+    assert config_started.wait(0.5)
+
+    release_config.set()
+    statistics.stop()
+
+
+def test_pending_records_are_bounded(statistics_factory, monkeypatch):
+    config_started = threading.Event()
+    release_config = threading.Event()
+
+    def blocked_config(_self):
+        config_started.set()
+        release_config.wait(5)
+
+    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
+    monkeypatch.setattr(api_statistics_module, "_MAX_PENDING_RECORDS", 3)
+    statistics = statistics_factory()
+    assert config_started.wait(0.5)
+
+    for _ in range(100):
+        statistics.record("intranode_dispatch", 7)
+    release_config.set()
+    statistics.stop()
+
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("intranode_dispatch", 3, 7)
+    ]
+
+
+def test_stuck_child_process_is_not_closed():
+    class StubbornProcess:
+        def __init__(self):
+            self.closed = False
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            self.closed = True
+
+    process = StubbornProcess()
+    with pytest.warns(RuntimeWarning, match="still alive after kill"):
+        api_statistics_module._close_write_process(process, "log")
+
+    assert not process.closed
+
+
+def test_stop_does_not_wait_indefinitely_for_writer(
+    statistics_factory, monkeypatch
+):
+    writer_started = threading.Event()
+    config_started = threading.Event()
+    release_writer = threading.Event()
+    release_config = threading.Event()
+
+    def blocked_writer(_self):
+        writer_started.set()
+        release_writer.wait(5)
+
+    def blocked_config(_self):
+        config_started.set()
+        release_config.wait(5)
+
+    monkeypatch.setattr(ApiStatistics, "_run", blocked_writer)
+    monkeypatch.setattr(ApiStatistics, "_run_config", blocked_config)
+    monkeypatch.setattr(api_statistics_module, "_THREAD_JOIN_TIMEOUT_SECONDS", 0.05)
+    statistics = statistics_factory()
+    assert writer_started.wait(0.5)
+    assert config_started.wait(0.5)
+
+    with pytest.warns(RuntimeWarning, match="did not stop before timeout"):
+        start = time.monotonic()
+        statistics.stop()
+        assert time.monotonic() - start < 0.5
+
+    release_writer.set()
+    release_config.set()
+    for thread in (statistics._thread, statistics._config_thread):
+        if thread is not None:
+            thread.join()
+
+
+def test_rotation_keeps_five_numbered_backups(statistics_factory):
+    initial = statistics_factory()
+    log_path = initial.log_path
+    initial.stop()
+    log_path.mkdir(parents=True, exist_ok=True)
+    buffer_log = log_path / "buffer.log"
+
+    for _ in range(8):
+        with buffer_log.open("ab") as stream:
+            stream.truncate(100 * 1024 * 1024)
+        statistics = statistics_factory(log_path=log_path)
+        statistics.record("get_dispatch_layout", 1)
+        statistics.stop()
+
+    backups = sorted(log_path.glob("buffer_*.log"))
+    assert len(backups) == 5
+    assert buffer_log.exists()
+    assert all(path.stat().st_size > 0 for path in backups)
+
+
+def test_environment_invalid_values_fall_back(statistics_factory):
+    statistics = statistics_factory(
+        interval="invalid", enabled="invalid", console="invalid"
+    )
+
+    assert statistics.enabled is True
+    assert statistics.console_output is False
+    assert statistics.interval == 60
+    statistics.stop()
+
+
+def test_interval_is_at_least_one(statistics_factory):
+    statistics = statistics_factory(interval="0")
+    assert statistics.interval == 1
+    statistics.stop()
+
+
+def test_console_output(statistics_factory, capfd):
+    statistics = statistics_factory(console="true")
+    statistics.record("intranode_combine", 9)
+    statistics.stop()
+
+    output = capfd.readouterr().out
+    assert "intranode_combine, 1, 9" in output
