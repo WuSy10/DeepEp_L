@@ -16,6 +16,38 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# CPU 异常场景索引。原生协议的多个场景共用 test_native_generation_reuse，按编号定位相应断言。
+# 01       关闭同步报错后补扫并关文件       test_production_close_keeps_batches_after_sync_error
+# 02       单个采集源轮询报错               test_poll_drains_other_sources_after_logging_failure
+# 03       日志目录或文件权限错误           test_production_attach_failure_stays_local_under_warning_filter
+# 04       后台线程启动失败后清理和重试     test_production_poll_thread_start_failure
+# 05       完成序号超时后补记               test_native_generation_reuse
+# 06a–06b  非法轮询、超时与槽位配置         test_native_generation_reuse
+# 06c      Trace 元数据版本不匹配           test_metadata_rejects_old_native_extension
+# 06d      EP 组内采集开关不一致            test_trace_group_initialization
+# 06e      诊断模式或接口版本不匹配         test_metadata_only_and_mode_consensus
+# 06f      非法诊断参数                     test_reject_invalid_diagnostic_settings
+# 07       槽位复用后出现旧序号             test_native_generation_reuse
+# 08       关闭与析构同步失败               test_native_generation_reuse
+# 09       原生采集器初始化失败             test_native_generation_reuse
+# 10       Dispatch 原生入口报错            test_real_dispatch_wrapper_python_probe
+# 11       JSONL 内容异常                   test_validate_production_trace
+# 12a      后台扫描期间释放 Buffer          test_production_poll_defers_reentrant_detach
+# 12b      挂载新日志组期间释放旧 Buffer    test_production_attach_defers_reentrant_detach
+
+TRACE_STARTUP_FAULTS = ("bad-log-dir", "thread-start", "bad-native-config")
+# NPU 异常场景按编号排列，同时用作 --trace-fault 选项和 pytest 参数。
+NPU_TRACE_FAULTS = (
+    "bad-log-dir",        # 13 日志目录被普通文件占用
+    "thread-start",       # 14 采集线程启动失败
+    "close-sync",         # 15 退出同步报错
+    "log-write-error",    # 16 部分写入后磁盘空间不足
+    "late-completion",    # 17 真机 kernel 超时后补记完成
+    "bad-native-config",  # 18 原生采集器拒绝非法配置
+    "slot-reuse",         # 19 超过 128 槽位后的采集完整性
+    "invalid-jsonl",      # 20 真机日志副本缺少字段
+)
+
 
 def load_monitor(directory):
     spec = importlib.util.spec_from_file_location("trace_monitor_test", ROOT / "deep_ep/utils/kernel_trace.py")
@@ -83,6 +115,7 @@ def test_python_monitor_shared_source_and_shutdown(tmp_path, monkeypatch):
     assert not worker.is_alive()
 
 
+# 异常场景 01（CPU，已有）：模拟退出前设备同步超时，验证已完成的日志记录仍会写出。
 @pytest.mark.parametrize("close_kind", ["last-group", "last-source", "shutdown"])
 def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, close_kind):
     from types import SimpleNamespace
@@ -173,95 +206,15 @@ def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, 
         monitor.shutdown()
 
 
-@pytest.mark.parametrize("target", [1, 2], ids=["current-source", "next-source"])
-def test_production_poll_defers_reentrant_detach(monkeypatch, target):
-    from types import SimpleNamespace
-
-    module = load_trace_module()
-    monitor = module.KernelTrace
-    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
-    events = []
-    continued = threading.Event()
-
-    class Recorder:
-        @classmethod
-        def open(cls, source, device, comm_id):
-            recorder = cls()
-            recorder.bus_id = device
-            recorder.groups = set()
-            return recorder
-
-        def attach(self, comm_id):
-            self.groups.add(comm_id)
-
-        def write(self, batches):
-            for comm_id, payload in batches:
-                assert comm_id in self.groups
-                events.append(("write", int(comm_id), payload))
-
-        def detach(self, comm_id):
-            self.groups.remove(comm_id)
-            events.append(("detach", int(comm_id)))
-
-    class Source:
-        poll_interval_ms = 2
-
-        def __init__(self, identity):
-            self.identity = identity
-            self.polled = False
-
-        def calibration(self):
-            return dict(device=self.identity)
-
-        def synchronize(self):
-            raise AssertionError("the caller already synchronized")
-
-        def drain_production_batches(self, bus_id, closing=False):
-            assert bus_id == self.identity
-            if closing:
-                events.append(("drain", self.identity, True))
-                return [(str(self.identity), b"final\n")]
-            if self.polled:
-                return []
-            self.polled = True
-            events.append(("drain", self.identity, False))
-            if self.identity == 1:
-                # Model a Buffer finalizer running while the native binding returns this batch.
-                monitor.detach(target, str(target), synchronized=True)
-            if self.identity == 3:
-                continued.set()
-            return [(str(self.identity), b"poll\n")]
-
-    monkeypatch.setattr(module, "_TraceRecorder", Recorder)
-    try:
-        with monitor._lock:
-            for identity in (1, 2, 3):
-                source = Source(identity)
-                native = SimpleNamespace(get_kernel_trace=lambda s=source: s)
-                assert monitor.attach(native, str(identity)) == identity
-            worker = monitor._thread
-
-        assert continued.wait(2), "polling did not reach the surviving source"
-        with monitor._lock:
-            assert worker is monitor._thread and worker.is_alive()
-            assert target not in monitor._sources
-            assert events.index(("write", 1, b"poll\n")) < events.index(("drain", target, True))
-            assert events.index(("write", target, b"final\n")) < events.index(("detach", target))
-            if target == 2:
-                assert ("drain", target, False) not in events
-    finally:
-        with monitor._lock:
-            for identity in tuple(monitor._sources):
-                monitor.detach(identity, str(identity), synchronized=True)
-        monitor.shutdown()
-
-
+# 异常场景 02（CPU，已有）：在后台轮询中注入磁盘空间不足异常，验证其他采集器继续轮询。
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_poll_drains_other_sources_after_logging_failure(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     monitor = load_monitor(tmp_path)
     monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_MODE", "")
+    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_TIMING", "0")
     continued = threading.Event()
 
     class Source:
@@ -297,59 +250,7 @@ def test_poll_drains_other_sources_after_logging_failure(tmp_path, monkeypatch):
         monitor.shutdown()
 
 
-def test_production_attach_defers_reentrant_detach(monkeypatch):
-    from types import SimpleNamespace
-
-    module = load_trace_module()
-    monitor = module.KernelTrace
-    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
-    events = []
-
-    class Recorder:
-        bus_id = 0
-
-        def __init__(self):
-            self.groups = set()
-            self.closed = False
-
-        def attach(self, comm_id):
-            if comm_id == "2":
-                # Model the previous Buffer finalizing during new-group file creation.
-                monitor.detach(1, "1", synchronized=True)
-                if self.closed:
-                    raise OSError("trace directory closed during attach")
-            self.groups.add(comm_id)
-            events.append(("attach", comm_id))
-
-        def write(self, batches):
-            pass
-
-        def detach(self, comm_id):
-            self.groups.remove(comm_id)
-            self.closed = not self.groups
-            events.append(("detach", comm_id))
-
-    recorder = Recorder()
-    monkeypatch.setattr(module._TraceRecorder, "open", lambda *args: recorder)
-    source = SimpleNamespace(
-        identity=1,
-        poll_interval_ms=60_000,
-        calibration=lambda: {"device": 0},
-        synchronize=lambda: None,
-        drain_production_batches=lambda *args: [],
-    )
-    native = SimpleNamespace(get_kernel_trace=lambda: source)
-    try:
-        assert monitor.attach(native, "1") == 1
-        assert monitor.attach(native, "2") == 1
-        assert events == [("attach", "1"), ("attach", "2"), ("detach", "1")]
-        assert recorder.groups == {"2"} and not recorder.closed
-        monitor.detach(1, "2", synchronized=True)
-        assert recorder.closed
-    finally:
-        monitor.shutdown()
-
-
+# 异常场景 03（CPU，已有）：模拟打开日志目录或创建新通信组文件时权限不足。
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 @pytest.mark.parametrize("reuse_source", [False, True], ids=["first-source", "shared-source"])
 def test_production_attach_failure_stays_local_under_warning_filter(monkeypatch, reuse_source):
@@ -394,6 +295,63 @@ def test_production_attach_failure_stays_local_under_warning_filter(monkeypatch,
         assert monitor.attach(native, "3") == 1
     finally:
         monitor.shutdown()
+
+
+# 异常场景 04（CPU，新增）：模拟后台线程启动失败，验证已挂载的通信组被清理且可以重试。
+def test_production_poll_thread_start_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    module = load_trace_module()
+    monitor = module.KernelTrace
+    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+
+    class Recorder:
+        bus_id = 0
+
+        def __init__(self):
+            self.groups = set()
+
+        def attach(self, comm_id):
+            self.groups.add(comm_id)
+
+        def detach(self, comm_id):
+            self.groups.remove(comm_id)
+
+        def write(self, batches):
+            pass
+
+    recorder = Recorder()
+    monkeypatch.setattr(module._TraceRecorder, "open", lambda *args: recorder)
+    source = SimpleNamespace(
+        identity=1,
+        poll_interval_ms=60_000,
+        calibration=lambda: {"device": 0},
+        synchronize=lambda: None,
+        drain_production_batches=lambda *args: [],
+    )
+    native = SimpleNamespace(get_kernel_trace=lambda: source)
+    start = threading.Thread.start
+
+    def fail_poller_start(thread):
+        if thread is monitor._thread:
+            assert recorder.groups == {"1"}
+            raise RuntimeError("can't start new thread")
+        return start(thread)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(threading.Thread, "start", fail_poller_start)
+            with pytest.warns(RuntimeWarning, match="can't start new thread"):
+                assert monitor.attach(native, "1") is None
+        assert monitor._sources == {} and monitor._thread is None
+        assert not recorder.groups
+
+        assert monitor.attach(native, "1") == source.identity
+        worker = monitor._thread
+        assert worker.is_alive() and recorder.groups == {"1"}
+    finally:
+        monitor.shutdown()
+    assert not worker.is_alive() and not recorder.groups
 
 
 @pytest.mark.parametrize("windowed", [False, True])
@@ -459,17 +417,28 @@ using aclrtContext=void*;
 constexpr int ACL_SUCCESS=0, ACL_HOST_REGISTER_MAPPED=1;
 inline int mock_free_host_calls=0, mock_unregister_calls=0;
 inline int mock_sync_calls=0, mock_timed_sync_calls=0, mock_sync_timeout_ms=0;
+inline int mock_stream_sync_calls=0, mock_destroy_stream_calls=0;
 inline bool mock_sync_fails=false;
+inline bool mock_host_register_fails=false, mock_stream_sync_fails=false, mock_publish_tick=true;
 inline int aclrtGetCurrentContext(void** p){*p=(void*)1;return 0;}
 inline int aclrtSetCurrentContext(void*){return 0;}
 inline int aclrtGetDevice(int* p){*p=0;return 0;}
 inline int aclrtMallocHost(void** p,size_t n){*p=calloc(1,n);return !*p;}
 inline int aclrtFreeHost(void* p){++mock_free_host_calls;free(p);return 0;}
-inline int aclrtHostRegister(void* p,size_t,int,void** q){*q=p;return 0;}
+inline int aclrtHostRegister(void* p,size_t,int,void** q)
+{
+    if (mock_host_register_fails) return 1;
+    *q = p;
+    return ACL_SUCCESS;
+}
 inline int aclrtHostUnregister(void*){++mock_unregister_calls;return 0;}
 inline int aclrtCreateStream(void** p){*p=(void*)1;return 0;}
-inline int aclrtDestroyStream(void*){return 0;}
-inline int aclrtSynchronizeStream(void*){return 0;}
+inline int aclrtDestroyStream(void*){++mock_destroy_stream_calls;return ACL_SUCCESS;}
+inline int aclrtSynchronizeStream(void*)
+{
+    ++mock_stream_sync_calls;
+    return mock_stream_sync_fails ? 1 : ACL_SUCCESS;
+}
 inline int aclrtSynchronizeDevice(){++mock_sync_calls;return 0;}
 inline int aclrtSynchronizeDeviceWithTimeout(int32_t timeout_ms)
 {
@@ -491,7 +460,10 @@ inline int aclrtSynchronizeDeviceWithTimeout(int32_t timeout_ms)
 using namespace ascend_deepep::trace;
 int gil_calls=0;
 int fake_gil(){++gil_calls; return 1;}
-extern "C" void kernel_trace_clock_do(void*,uint8_t* p){*reinterpret_cast<uint64_t*>(p)=100;}
+extern "C" void kernel_trace_clock_do(void*,uint8_t* p)
+{
+    if (mock_publish_tick) *reinterpret_cast<uint64_t*>(p) = 100;
+}
 int main(){
     unsetenv("DEEPEP_TRACE_RECORDER_ENABLE");
     setenv("DEEPEP_TRACE_DIR", "/unused", 1);
@@ -546,6 +518,7 @@ int main(){
      p.Finish();}
     auto missing=TakeHostDispatchProbe();
     assert(missing.samples[0].notify_done==0 && missing.samples[0].notify_ticks[0]==0);
+    // 异常场景 05（CPU，已有）：等待 AIV 的 done_seq 时只记一次超时，收齐后补记同一 gid 的完成事件。
     for (bool override_timeout : {false, true}) {
         if (override_timeout) setenv("DEEPEP_TRACE_TIMEOUT_MS", "10", 1);
         auto recorder_source = KernelTrace::Open();
@@ -580,6 +553,7 @@ int main(){
         assert(done[0].values.at("gid") == static_cast<int64_t>(ticket.sequence));
         assert(done[0].values.at("start_tick") == 50 && done[0].values.at("end_tick") == 300);
     }
+    // 异常场景 06a（CPU，已有）：拒绝非法轮询间隔与超时值。已打开的采集器沿用初始化时读到的配置。
     setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "0", 1);
     assert(!KernelTrace::Open());
     setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "8", 1);
@@ -648,7 +622,7 @@ int main(){
         auto store=[&](int offset,uint64_t value){
             __atomic_store_n(reinterpret_cast<uint64_t*>(bytes+offset),value,__ATOMIC_RELEASE);
         };
-        // Old nonzero values must never complete the new generation.
+        // 异常场景 07（CPU，已有）：槽位复用后，忽略上一轮 AIV 的非零 tick 和 done_seq。
         for(int core=0;core<2;++core) {
             store(core*kCoreBytes,900);
             store(core*kCoreBytes+8,999);
@@ -656,7 +630,7 @@ int main(){
         }
         auto launch=sink->Drain(); assert(launch.size()==1 && launch[0].event=="launch");
         store(0,0); store(8,30); store(kLineBytes,ticket.sequence);
-        assert(sink->Drain().empty()); // Second AIV still belongs to an old generation.
+        assert(sink->Drain().empty()); // 第二个 AIV 的 done_seq 仍属于旧一轮。
         store(kCoreBytes,5);store(kCoreBytes+8,40);
         store(kCoreBytes+kLineBytes,ticket.sequence);
         auto done=sink->Drain();assert(done.size()==1 && done[0].event=="end");
@@ -709,11 +683,13 @@ int main(){
     assert(deferred.back().values.at("dropped")==0);
     assert(deferred.back().values.at("incomplete")==0);
     sink.reset();
+    // 异常场景 06b（CPU，已有）：拒绝空值、超出范围以及带符号或后缀的槽位数。
     for (const char* invalid : {"", "127", "16385", "-1", "512oops"}) {
         setenv("DEEPEP_TRACE_SLOTS", invalid, 1);
         assert(!KernelTrace::Open());
     }
     unsetenv("DEEPEP_TRACE_SLOTS");
+    // 异常场景 08（CPU，已有）：关闭同步和析构各使用 2 秒超时，析构成功确认安全后才释放映射。
     for (bool cleanup_succeeds : {false, true}) {
         sink=KernelTrace::Open(); assert(sink);
         const int timed_sync_calls = mock_timed_sync_calls;
@@ -733,6 +709,46 @@ int main(){
         assert(mock_sync_timeout_ms == 2000);
         assert(mock_unregister_calls == unregister_calls + cleanup_succeeds);
         assert(mock_free_host_calls == free_calls + cleanup_succeeds);
+    }
+    // 异常场景 09（CPU，新增）：用假 ACL 注入映射注册失败、校准同步返回错误和校准缺少 tick。
+    {
+        const int free_calls = mock_free_host_calls;
+        const int unregister_calls = mock_unregister_calls;
+        const int timed_sync_calls = mock_timed_sync_calls;
+        const int stream_sync_calls = mock_stream_sync_calls;
+        mock_host_register_fails = true;
+        assert(!KernelTrace::Open());
+        mock_host_register_fails = false;
+        assert(mock_free_host_calls == free_calls + 1);
+        assert(mock_unregister_calls == unregister_calls);
+        assert(mock_timed_sync_calls == timed_sync_calls && mock_stream_sync_calls == stream_sync_calls);
+    }
+    // 分别模拟校准流同步报错，以及同步成功但校准 kernel 未写入 tick。
+    for (bool stream_sync_fails : {true, false}) {
+        const int free_calls = mock_free_host_calls;
+        const int unregister_calls = mock_unregister_calls;
+        const int timed_sync_calls = mock_timed_sync_calls;
+        const int stream_sync_calls = mock_stream_sync_calls;
+        const int destroy_stream_calls = mock_destroy_stream_calls;
+        mock_stream_sync_fails = stream_sync_fails;
+        mock_publish_tick = stream_sync_fails;
+        assert(!KernelTrace::Open());
+        assert(mock_stream_sync_calls == stream_sync_calls + 1);
+        assert(mock_destroy_stream_calls == destroy_stream_calls + 1);
+        assert(mock_timed_sync_calls == timed_sync_calls + 1);
+        assert(mock_unregister_calls == unregister_calls + 1);
+        assert(mock_free_host_calls == free_calls + 1);
+    }
+    mock_publish_tick = true;
+    {
+        // 同一 context 可以重新初始化，退出时正常注销并释放映射。
+        const int free_calls = mock_free_host_calls;
+        const int unregister_calls = mock_unregister_calls;
+        sink=KernelTrace::Open();
+        assert(sink && sink->Calibration().values.at("tick") == 100);
+        sink.reset();
+        assert(mock_unregister_calls == unregister_calls + 1);
+        assert(mock_free_host_calls == free_calls + 1);
     }
     TraceRecord encoded{"end", "dispatch", "kernel", {{"large", 9223372036854775807LL}},
         {{"escaped", "quote\"\\\n\t"}}};
@@ -1032,6 +1048,7 @@ def test_metadata_scalar_shape_cache_and_view_lifetime():
     assert dict(saved) == original
 
 
+# 异常场景 06c（CPU，已有）：元数据版本不匹配时，启用采集会明确报错。
 def test_metadata_rejects_old_native_extension():
     native = MetadataNative()
     native.kernel_trace_metadata_version = 1
@@ -1065,6 +1082,7 @@ def test_trace_group_initialization(monkeypatch):
     assert first.fields["buffer_id"] != second.fields["buffer_id"]
     assert proposals[0][1] == comm_id and proposals[1][1] is None
     assert bit_counts == [64]
+    # 异常场景 06d（CPU，已有）：EP 组内开关不一致时拒绝初始化。
     monkeypatch.delenv("DEEPEP_TRACE_RECORDER_ENABLE")
     with pytest.raises(ValueError, match="all EP ranks"):
         module.attach_trace_session(native, None, 1, 2, gather)
@@ -1087,6 +1105,7 @@ def test_metadata_only_and_mode_consensus(monkeypatch):
         pass
     stats = session.diagnostic_stats["fresh_dispatch"]
     assert stats["calls"] == 1 and stats["enter_ns"] > 0 and stats["restore_ns"] > 0
+    # 异常场景 06e（CPU，已有）：拒绝不一致的诊断模式和过旧的诊断接口。
     with pytest.raises(ValueError, match="all EP ranks"):
         module.attach_trace_session(native, None, 0, 1, lambda *items: [(True, "comm", "full", True)])
     native.kernel_trace_diagnostic_version = 3  # Old extension lacks configurable trace capacity.
@@ -1094,6 +1113,7 @@ def test_metadata_only_and_mode_consensus(monkeypatch):
         module.attach_trace_session(native, None, 0, 1, lambda *items: [items[-1]])
 
 
+# 异常场景 06f（CPU，已有）：拒绝非法诊断模式和值。
 @pytest.mark.parametrize("mode,timing", [("bogus", "0"), ("", "1"), ("full", "yes"), ("record_only", "1")])
 def test_reject_invalid_diagnostic_settings(monkeypatch, mode, timing):
     module = load_trace_module()
@@ -1931,6 +1951,127 @@ def validate_production_trace(directory, manifests, args):
                     raise ValueError(f"{log_path}: production trace logger reported failure: {line.strip()}")
 
 
+# 异常场景 19（NPU，新增）：完成记录超过采集器的 128 个槽位，验证实际槽位复用。
+def assert_npu_trace_slot_reuse(trace, ep_size):
+    completed_gids = [set() for _ in range(ep_size)]
+    for path in trace.rglob("trmt-deepep-trace-*.txt"):
+        with path.open(encoding="utf-8") as log:
+            for line in log:
+                row = json.loads(line)
+                if row["type"] == 2:
+                    completed_gids[row["rank"]].add(row["gid"])
+    for rank, gids in enumerate(completed_gids):
+        if len(gids) <= 128:
+            raise AssertionError(f"rank {rank}: slot reuse needs more than 128 completed gids, got {len(gids)}")
+
+
+# 异常场景 20（NPU，新增）：删除真机日志副本的字段，验证校验器拒绝副本且原始日志保持完整。
+def assert_npu_trace_corruption_rejected(trace, manifests, args):
+    corrupted_trace = trace.with_name("trace-corrupt")
+    shutil.copytree(trace, corrupted_trace)
+    for path in sorted(corrupted_trace.rglob("trmt-deepep-trace-*.txt")):
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            row = json.loads(line)
+            if row["type"] != 2:
+                continue
+            original_path = trace / path.relative_to(corrupted_trace)
+            original = original_path.read_bytes()
+            del row["num_sms"]
+            lines[index] = json.dumps(row) + "\n"
+            path.write_text("".join(lines), encoding="utf-8")
+            with pytest.raises(ValueError, match=f"invalid production trace schema for op {row['op']}"):
+                validate_production_trace(corrupted_trace, manifests, args)
+            if original_path.read_bytes() != original:
+                raise AssertionError(f"corruption check unexpectedly changed {original_path}")
+            return
+    raise AssertionError(f"{trace}: no production trace completion record to corrupt")
+
+
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("host_entry", [False, True])
+def test_real_dispatch_wrapper_python_probe(monkeypatch, trace_enabled, enabled, host_entry):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from deep_ep.backends.direct import elastic as m
+
+    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_MODE", "")
+    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_TIMING", "0")
+    monkeypatch.setenv("DEEPEP_CLOS_DISPATCH_HOST_ENTRY", str(int(host_entry)))
+    monkeypatch.setenv("DEEPEP_CLOS_DISPATCH_HOST_TIMING", "0")
+    monkeypatch.setenv("DEEPEP_CLOS_NOTIFY_HOST_PREP", "0")
+    monkeypatch.setenv("DEEPEP_CLOS_NOTIFY_DEFER_PLAN", "0")
+    monkeypatch.setenv("DEEPEP_CLOS_V2_SIMT_LAYOUT", "0")
+    monkeypatch.setattr(m, "load_native_module", lambda: SimpleNamespace(dispatch_host_entry_version=1))
+    module = load_trace_module()
+    native = MetadataNative()
+    b = object.__new__(m.ElasticBuffer)
+    b._destroyed = True  # Avoid real runtime destruction in this Host-only fixture.
+    b._ensure_alive = lambda: None
+    b._validate_handle = lambda h: None
+    b.group = None
+    b.num_max_tokens_per_rank, b.hidden, b.num_topk, b.num_ranks = 32, 6144, 8, 4
+    b.use_fp8_dispatch, b.allow_hybrid_mode, b.num_bytes, b.num_device_aiv = False, True, 100000, 64
+    b._udma_auto_policy = None
+    b._udma_config = SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8)
+    b._communication_stream, b._handle_token = None, object()
+    b.transport, b._use_single_source_combine = "udma", False
+    b._fused_layout_notify = False
+    b.get_buffer_size_hint = lambda *args: 0
+    b._finish_comm_event = lambda *args, **kwargs: "event"
+    b._trace_session = module.KernelTraceSession(native, "comm", 4) if trace_enabled else None
+    for name in ("_validate_dispatch_scope", "_validate_dispatch_tensors", "_record_recv_outputs_on_current_stream"):
+        monkeypatch.setattr(m, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(m, "_get_allocation_stream_id", lambda *args: None)
+    monkeypatch.setattr(m, "_try_record_event", lambda *args: None)
+    monkeypatch.setattr(m, "_use_stream_after_event", lambda *args: nullcontext())
+    x, routes = MetadataTensor(32, 6144), MetadataTensor(32, 8)
+    routes.clone = lambda: routes
+
+    def result(*args):
+        return (x, None, routes, None, [32] * 32, object(), object(), object(), object(), object(), object())
+
+    def fresh(*args):
+        fields = getattr(native.context, "fields", {})
+        assert ("api_call_id" in fields) is trace_enabled
+        return result(), [object() for _ in range(5)]
+
+    b._native = SimpleNamespace(
+        get_dispatch_layout=lambda *args: (object(), None, object(), object()),
+        intranode_dispatch_with_handle=fresh,
+        intranode_dispatch_from_topk=lambda *args: (*fresh(*args), object()),
+        intranode_dispatch_with_plan=result,
+    )
+    if enabled:
+        b._dispatch_python_probe = module.DispatchPythonProbe(2)
+    first = b.dispatch(x, topk_idx=routes, num_experts=128)
+    b.dispatch(x, handle=first[3])  # Cached dispatch must not consume a fresh probe row.
+    second = b.dispatch(x, topk_idx=routes, num_experts=128)
+    assert first[0] is x and second[-1] == "event"
+    assert getattr(native.context, "fields", {}) == {}
+    if enabled:
+        args = npu_parser().parse_args(["--output", "unused", "--warmup", "0", "--windows", "1", "--iterations", "1"])
+        report = validate_python_dispatch_report(b._dispatch_python_probe.take(), args, trace_enabled)
+        assert len(report["samples"]) == 2
+        assert native.templates == (3 if trace_enabled else 0)  # Base + fresh + cached templates.
+        b._dispatch_python_probe = module.DispatchPythonProbe(1)
+
+        # 异常场景 10（CPU，已有）：模拟 Dispatch 原生入口报错，校验元数据恢复和未完成样本拒收。
+        def fail(*args):
+            raise RuntimeError("fixture native failure")
+
+        if host_entry:
+            b._native.intranode_dispatch_from_topk = fail
+        else:
+            b._native.intranode_dispatch_with_handle = fail
+        with pytest.raises(RuntimeError, match="fixture native failure"):
+            b.dispatch(x, topk_idx=routes, num_experts=128)
+        assert getattr(native.context, "fields", {}) == {}
+        with pytest.raises(RuntimeError, match="incomplete"):
+            b._dispatch_python_probe.take()
+
+
 @pytest.mark.parametrize(
     "api_version, corruption, message",
     [
@@ -1946,6 +2087,7 @@ def validate_production_trace(directory, manifests, args):
         ("v2", "ticks", "device ticks"),
         ("v2", "unpaired", "without completion"),
         ("v2", "mismatched_timeout", "mismatched"),
+        ("v2", "duplicate_event", "duplicate production trace record"),
         ("v2", "zero_counts", "op_count"),
         ("v2", "zero_dispatch_counts", "dispatch_count"),
         ("v2", "wrong_dispatch_association", "dispatch_count"),
@@ -1967,6 +2109,7 @@ def validate_production_trace(directory, manifests, args):
     ],
 )
 def test_validate_production_trace(tmp_path, api_version, corruption, message):
+    # 异常场景 11（CPU，已有）：用合成 JSONL 检查缺字段、错字段、重复事件和缺失完成记录。
     from types import SimpleNamespace
 
     combine_ops = (4,) if api_version == "v1" else (5, 6)
@@ -2048,6 +2191,8 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
                 )
             elif corruption == "mismatched_timeout":
                 timeout["stream"] += 1
+            elif corruption == "duplicate_event":
+                rows.append(dict(rows[0]))
             elif corruption in ("zero_counts", "zero_dispatch_counts"):
                 for row in rows:
                     row["dispatch_count"] = 0
@@ -2083,6 +2228,144 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
     else:
         with pytest.raises(ValueError, match=message):
             validate_production_trace(directory, manifests, args)
+
+
+# 异常场景 12a（CPU，已有）：模拟后台扫描期间释放 Buffer，验证先写完当前批次再解除挂载。
+@pytest.mark.parametrize("target", [1, 2], ids=["current-source", "next-source"])
+def test_production_poll_defers_reentrant_detach(monkeypatch, target):
+    from types import SimpleNamespace
+
+    module = load_trace_module()
+    monitor = module.KernelTrace
+    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+    events = []
+    continued = threading.Event()
+
+    class Recorder:
+        @classmethod
+        def open(cls, source, device, comm_id):
+            recorder = cls()
+            recorder.bus_id = device
+            recorder.groups = set()
+            return recorder
+
+        def attach(self, comm_id):
+            self.groups.add(comm_id)
+
+        def write(self, batches):
+            for comm_id, payload in batches:
+                assert comm_id in self.groups
+                events.append(("write", int(comm_id), payload))
+
+        def detach(self, comm_id):
+            self.groups.remove(comm_id)
+            events.append(("detach", int(comm_id)))
+
+    class Source:
+        poll_interval_ms = 2
+
+        def __init__(self, identity):
+            self.identity = identity
+            self.polled = False
+
+        def calibration(self):
+            return dict(device=self.identity)
+
+        def synchronize(self):
+            raise AssertionError("the caller already synchronized")
+
+        def drain_production_batches(self, bus_id, closing=False):
+            assert bus_id == self.identity
+            if closing:
+                events.append(("drain", self.identity, True))
+                return [(str(self.identity), b"final\n")]
+            if self.polled:
+                return []
+            self.polled = True
+            events.append(("drain", self.identity, False))
+            if self.identity == 1:
+                # Model a Buffer finalizer running while the native binding returns this batch.
+                monitor.detach(target, str(target), synchronized=True)
+            if self.identity == 3:
+                continued.set()
+            return [(str(self.identity), b"poll\n")]
+
+    monkeypatch.setattr(module, "_TraceRecorder", Recorder)
+    try:
+        with monitor._lock:
+            for identity in (1, 2, 3):
+                source = Source(identity)
+                native = SimpleNamespace(get_kernel_trace=lambda s=source: s)
+                assert monitor.attach(native, str(identity)) == identity
+            worker = monitor._thread
+
+        assert continued.wait(2), "polling did not reach the surviving source"
+        with monitor._lock:
+            assert worker is monitor._thread and worker.is_alive()
+            assert target not in monitor._sources
+            assert events.index(("write", 1, b"poll\n")) < events.index(("drain", target, True))
+            assert events.index(("write", target, b"final\n")) < events.index(("detach", target))
+            if target == 2:
+                assert ("drain", target, False) not in events
+    finally:
+        with monitor._lock:
+            for identity in tuple(monitor._sources):
+                monitor.detach(identity, str(identity), synchronized=True)
+        monitor.shutdown()
+
+
+# 异常场景 12b（CPU，已有）：模拟创建新组文件期间释放旧 Buffer，验证旧组延迟解除挂载。
+def test_production_attach_defers_reentrant_detach(monkeypatch):
+    from types import SimpleNamespace
+
+    module = load_trace_module()
+    monitor = module.KernelTrace
+    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+    events = []
+
+    class Recorder:
+        bus_id = 0
+
+        def __init__(self):
+            self.groups = set()
+            self.closed = False
+
+        def attach(self, comm_id):
+            if comm_id == "2":
+                # Model the previous Buffer finalizing during new-group file creation.
+                monitor.detach(1, "1", synchronized=True)
+                if self.closed:
+                    raise OSError("trace directory closed during attach")
+            self.groups.add(comm_id)
+            events.append(("attach", comm_id))
+
+        def write(self, batches):
+            pass
+
+        def detach(self, comm_id):
+            self.groups.remove(comm_id)
+            self.closed = not self.groups
+            events.append(("detach", comm_id))
+
+    recorder = Recorder()
+    monkeypatch.setattr(module._TraceRecorder, "open", lambda *args: recorder)
+    source = SimpleNamespace(
+        identity=1,
+        poll_interval_ms=60_000,
+        calibration=lambda: {"device": 0},
+        synchronize=lambda: None,
+        drain_production_batches=lambda *args: [],
+    )
+    native = SimpleNamespace(get_kernel_trace=lambda: source)
+    try:
+        assert monitor.attach(native, "1") == 1
+        assert monitor.attach(native, "2") == 1
+        assert events == [("attach", "1"), ("attach", "2"), ("detach", "1")]
+        assert recorder.groups == {"2"} and not recorder.closed
+        monitor.detach(1, "2", synchronized=True)
+        assert recorder.closed
+    finally:
+        monitor.shutdown()
 
 
 def boundary_labels(args):
@@ -2249,6 +2532,46 @@ def test_window_collection_rejects_capacity_overflow(tmp_path, options):
     assert not args.output.exists()
 
 
+# 异常场景 16（NPU，新增）：仅对当前轮转文件注入部分写入和磁盘空间不足，验证按完整日志行回滚。
+def assert_npu_trace_write_failure(trace_entry, comm_id, trace_dir):
+    import errno
+    from unittest.mock import patch
+
+    recorder = trace_entry["recorder"]
+    ring = recorder.groups[comm_id]
+    active_fd = ring.active
+    assert active_fd is not None and not ring.failed
+    path = trace_dir / ring.names[ring.index]
+    original = path.read_bytes()
+    assert original.endswith(b"\n")
+    line = original[original.rfind(b"\n", 0, len(original) - 1) + 1:]
+    assert line.startswith(b"{")
+
+    real_write = os.write
+    partial_write = False
+    failed_writes = 0
+
+    def write_with_fault(fd, data):
+        nonlocal partial_write, failed_writes
+        if fd != active_fd:
+            return real_write(fd, data)
+        if not partial_write:
+            assert data == line
+            count = real_write(fd, data[:1])
+            assert count == 1
+            partial_write = True
+            return count
+        failed_writes += 1
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with patch.object(os, "write", write_with_fault), pytest.raises(OSError) as error:
+        recorder.write([(comm_id, line)])
+    assert error.value.errno == errno.ENOSPC
+    assert partial_write and failed_writes >= 4
+    assert ring.failed and ring.size == len(original)
+    assert path.read_bytes() == original
+
+
 def configure_npu_reference(args):
     args.dtype, args.seed = "bf16", 20260823
     # The golden reference uses a positive channel count. Leave args.aiv unchanged for native default selection.
@@ -2258,6 +2581,11 @@ def configure_npu_reference(args):
 def npu_worker(args):
     """Use the installed wheel. CPU references and assertions stay outside timing."""
     import datetime
+    import errno
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    import warnings
+    from unittest.mock import Mock, patch
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -2269,6 +2597,7 @@ def npu_worker(args):
     import common as golden
 
     api_version = getattr(args, "api_version", "v2")
+    trace_fault = getattr(args, "trace_fault", None)
     legacy_buffer = api_version == "v1"
     validate_v1_trace_options(args)
     rank = int(os.environ["RANK"])
@@ -2308,18 +2637,41 @@ def npu_worker(args):
         KernelTrace._benchmark_directory = args.output / "trace"
         load_native_module()._configure_trace_test_mode(metadata_only=trace_mode == "metadata")
     started = time.perf_counter_ns()
-    if legacy_buffer:
-        buffer = Buffer(dist.group.WORLD, num_nvl_bytes=workspace_bytes, explicitly_destroy=True, transport="udma")
-    else:
-        buffer = ElasticBuffer(
-            dist.group.WORLD,
-            num_max_tokens_per_rank=args.num_tokens,
-            hidden=args.hidden,
-            num_topk=args.num_topk,
-            explicitly_destroy=True,
-            transport="udma",
-        )
+    with ExitStack() as startup:
+        if trace_fault in ("bad-log-dir", "thread-start"):
+            startup_warnings = startup.enter_context(warnings.catch_warnings(record=True))
+            warnings.simplefilter("always", RuntimeWarning)
+        if trace_fault == "thread-start":
+            # 异常场景 14（NPU，新）：仅让 Trace 后台线程启动报错，业务照常上卡执行。
+            start_thread = threading.Thread.start
+
+            def start_with_fault(thread):
+                if thread.name == "deepep-kernel-trace":
+                    raise RuntimeError("injected Trace thread start failure")
+                return start_thread(thread)
+
+            startup.enter_context(patch.object(threading.Thread, "start", start_with_fault))
+        if legacy_buffer:
+            buffer = Buffer(dist.group.WORLD, num_nvl_bytes=workspace_bytes, explicitly_destroy=True, transport="udma")
+        else:
+            buffer = ElasticBuffer(
+                dist.group.WORLD,
+                num_max_tokens_per_rank=args.num_tokens,
+                hidden=args.hidden,
+                num_topk=args.num_topk,
+                explicitly_destroy=True,
+                transport="udma",
+            )
     init_ns = time.perf_counter_ns() - started
+    if trace_fault in TRACE_STARTUP_FAULTS:
+        assert buffer._kernel_trace is None and buffer._trace_session is None
+        assert not KernelTrace._sources and KernelTrace._thread is None
+    if trace_fault in ("bad-log-dir", "thread-start"):
+        cause = f"[Errno {errno.ENOTDIR}]" if trace_fault == "bad-log-dir" else "injected Trace thread start failure"
+        assert any(
+            "KernelTrace logging unavailable:" in str(w.message) and cause in str(w.message)
+            for w in startup_warnings
+        ), [str(w.message) for w in startup_warnings]
     trace_entry = KernelTrace._sources.get(buffer._kernel_trace)
     deferred = os.environ.get("DEEPEP_TRACE_DIAGNOSTIC_MODE") == "record_only"
     if deferred:
@@ -2435,7 +2787,15 @@ def npu_worker(args):
         mask = (routes[rank] >= peer * args.experts_per_rank) & (routes[rank] < (peer + 1) * args.experts_per_rank)
         expected[mask.any(1)] += source[mask.any(1)].float()
     for weighted in (False, True):
+        # 异常场景 17（NPU，新增）：让一个 rank 晚提交首次 Combine，观察其他 rank 的真实 kernel 超时与补记完成。
+        skewed_combine = trace_fault == "late-completion" and not weighted
+        if skewed_combine and rank == 0:
+            dist.barrier()
+            time.sleep(0.8)
         result = consume(combine(weighted))
+        if skewed_combine and rank != 0:
+            dist.barrier()  # 先提交，再通知 rank 0 开始延时。
+            time.sleep(0.2)  # 给后台线程留出扫描仍在等待对端的 kernel 的时间。
         torch.npu.synchronize()
         golden._assert_equal("combine payload", result[0], expected.to(torch.bfloat16))
         if weighted:
@@ -2509,6 +2869,33 @@ def npu_worker(args):
             drains_before_destroy=trace_entry["deferred_drains"],
         )
     started = time.perf_counter_ns()
+    if trace_fault == "log-write-error" and rank == 0:
+        assert trace_entry is not None
+        with KernelTrace._lock:
+            KernelTrace._drain(trace_entry)
+            assert_npu_trace_write_failure(trace_entry, manifest["trace_comm_id"], args.output / "trace")
+    if trace_fault == "close-sync":
+        # 异常场景 15（NPU，新）：设备完成真实业务后，模拟 Trace 同步返回错误，保留真实日志写入链。
+        assert trace_entry is not None
+        sync_error = Mock(side_effect=RuntimeError("injected Trace close synchronization failure"))
+        source = trace_entry["source"]
+        shutdown_thread = threading.current_thread()
+        shutdown_scans = []
+
+        def drain_with_evidence(bus_id, closing):
+            if threading.current_thread() is shutdown_thread:
+                shutdown_scans.append((closing, sync_error.called))
+            return source.drain_production_batches(bus_id, closing)
+
+        with KernelTrace._lock:
+            trace_entry["source"] = SimpleNamespace(
+                synchronize=sync_error, drain_production_batches=drain_with_evidence
+            )
+        with pytest.warns(RuntimeWarning, match="KernelTrace device synchronization failed during close"):
+            KernelTrace.shutdown()
+        sync_error.assert_called_once_with()
+        assert shutdown_scans == [(False, False), (True, True)], shutdown_scans
+        assert not KernelTrace._sources and KernelTrace._thread is None
     buffer.destroy()  # Flush/close trace before the controller validates logs.
     manifest["destroy_and_drain_ns"] = time.perf_counter_ns() - started
     if deferred:
@@ -2522,6 +2909,10 @@ def npu_parser():
 
     parser = argparse.ArgumentParser(description="KernelTrace real-NPU metadata and trace off/on acceptance")
     parser.add_argument("--npu", action="store_true")
+    parser.add_argument(
+        "--trace-fault", choices=NPU_TRACE_FAULTS,
+        help="run one real-NPU trial with a controlled Trace fault (not a performance acceptance)",
+    )
     parser.add_argument(
         "--api-version", choices=("v1", "v2"), default="v2",
         help="Buffer API used for ordinary acceptance (default: v2)",
@@ -2712,6 +3103,16 @@ def launch_npu_trial(args, destination, mode, diagnostic=False, *, trial_name=No
                 env["DEEPEP_TRACE_DIAGNOSTIC_TIMING"] = "1" if args.diagnostic_timing else "0"
         else:
             env["DEEPEP_TRACE_DIR"] = str(destination / "trace")
+    trace_fault = getattr(args, "trace_fault", None)
+    if trace_fault:
+        # 异常试次使用固定的采集参数，避免外部配置先于指定的故障生效。
+        env.update(DEEPEP_TRACE_POLL_INTERVAL_MS="2", DEEPEP_TRACE_TIMEOUT_MS="10000")
+    if trace_fault == "late-completion":
+        # 早提交的 rank 必须先异步返回，才能进入通知 rank 0 的 Host barrier。
+        env.update(DEEPEP_TRACE_TIMEOUT_MS="30", ASCEND_LAUNCH_BLOCKING="0")
+    elif trace_fault == "bad-native-config":
+        # 异常场景 18（NPU，新增）：给真实采集器传入非法轮询间隔，验证它拒绝启动而业务继续执行。
+        env["DEEPEP_TRACE_POLL_INTERVAL_MS"] = "0"
     command = [sys.executable, "-m", "torch.distributed.run"]
     if args.nnodes == 1:
         command += ["--standalone", "--nnodes=1"]
@@ -2738,6 +3139,8 @@ def launch_npu_trial(args, destination, mode, diagnostic=False, *, trial_name=No
             command += ["--" + key.replace("_", "-"), str(value)]
     if getattr(args, "api_version", "v2") == "v1":
         command += ["--api-version", "v1"]
+    if trace_fault:
+        command += ["--trace-fault", trace_fault]
     if diagnostic:
         command.append("--diagnostic")
     if args.windowed_collection:
@@ -2759,6 +3162,124 @@ def npu_trial_values(args, manifests):
     return {
         op: statistics.median(max(m["timings_ns"][op][w] for m in manifests) for w in range(args.windows))
         for op in PERF_OPS
+    }
+
+
+def assert_npu_trace_late_completion(trace, api_version):
+    combine_op = 4 if api_version == "v1" else 5
+    events = {}
+    for path in trace.glob("trmt-deepep-trace-*.txt"):
+        with path.open(encoding="utf-8") as log:
+            for line in log:
+                row = json.loads(line)
+                if row["rank"] != 0 and row["op"] == combine_op and row["op_count"] == 0:
+                    events.setdefault((row["rank"], row["gid"]), []).append(row["type"])
+    if not any(kinds == [1, 2] for kinds in events.values()):
+        raise AssertionError(f"op {combine_op}: no first Combine recorded a timeout followed by completion: {events}")
+
+
+def run_npu_trace_fault(args):
+    validate_npu_topology(args)
+    if args.nnodes != 1 or any((
+        args.diagnostic, args.windowed_collection, args.host_dispatch_timing, args.python_dispatch_timing,
+    )):
+        raise ValueError("--trace-fault requires a single-node production trial")
+    if args.windows < 1 or args.iterations < 1 or args.warmup < 0:
+        raise ValueError("--trace-fault requires positive windows and iterations, and non-negative warmup")
+    if args.trace_fault == "late-completion" and args.ep_size < 2:
+        raise ValueError("--trace-fault late-completion requires at least two ranks")
+    if args.trace_fault == "slot-reuse":
+        # 每轮四种 API 至少各启动一个 kernel，确保单 rank 总启动数超过 128 个槽位。
+        args.iterations = max(args.iterations, 128 // len(PERF_OPS) + 1)
+    destination = args.output.resolve()
+    destination.mkdir(parents=True, exist_ok=False)
+    trace = destination / "trace"
+    sentinel = "trace path must remain a file\n"
+    if args.trace_fault == "bad-log-dir":
+        # 异常场景 13（NPU，新）：用普通文件占据日志目录路径，验证打开失败时业务精度仍通过。
+        trace.write_text(sentinel, encoding="utf-8")
+
+    launch_npu_trial(args, destination, "production")
+    manifests = [
+        json.loads((destination / f"rank{rank}.json").read_text(encoding="utf-8"))
+        for rank in range(args.ep_size)
+    ]
+    assert all(m["rank"] == rank and m["precision_passed"] for rank, m in enumerate(manifests))
+    if args.trace_fault in TRACE_STARTUP_FAULTS:
+        assert all(not m["trace_ring_active"] and m["trace_comm_id"] is None for m in manifests)
+        assert not any(path.stat().st_size for path in destination.rglob("trmt-deepep-trace-*.txt"))
+        if args.trace_fault == "bad-log-dir":
+            assert trace.read_text(encoding="utf-8") == sentinel
+        if args.trace_fault == "bad-native-config":
+            worker_log = (destination / "run.log").read_text(encoding="utf-8", errors="replace")
+            assert "DeepEP kernel trace disabled: DEEPEP_TRACE_POLL_INTERVAL_MS must be a positive integer" in worker_log
+    else:
+        validate_production_trace(trace, manifests, args)
+        if args.trace_fault == "late-completion":
+            assert_npu_trace_late_completion(trace, args.api_version)
+        elif args.trace_fault == "slot-reuse":
+            assert_npu_trace_slot_reuse(trace, args.ep_size)
+        elif args.trace_fault == "invalid-jsonl":
+            assert_npu_trace_corruption_rejected(trace, manifests, args)
+    (destination / "fault.json").write_text(
+        json.dumps(dict(passed=True, scenario=args.trace_fault, ranks=args.ep_size), indent=2), encoding="utf-8"
+    )
+    print(f"PASS {args.trace_fault}: see {destination / 'fault.json'}", flush=True)
+    return True
+
+
+@pytest.mark.parametrize("trace_fault", NPU_TRACE_FAULTS)
+def test_npu_trace_fault_controller(tmp_path, monkeypatch, trace_fault):
+    args = npu_parser().parse_args([
+        "--output", str(tmp_path / "fault"), "--trace-fault", trace_fault, "--ep-size", "2",
+    ])
+    validated = []
+    monkeypatch.setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "invalid")
+    monkeypatch.setenv("DEEPEP_TRACE_TIMEOUT_MS", "invalid")
+    monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "1")
+
+    def fake_process(command, destination, env, log, timeout):
+        assert command[command.index("--trace-fault") + 1] == trace_fault and "--worker" in command
+        assert env["DEEPEP_TRACE_RECORDER_ENABLE"] == "1"
+        assert Path(env["DEEPEP_TRACE_DIR"]) == destination / "trace"
+        assert (destination / "trace").is_file() == (trace_fault == "bad-log-dir")
+        assert env["DEEPEP_TRACE_POLL_INTERVAL_MS"] == ("0" if trace_fault == "bad-native-config" else "2")
+        assert env["DEEPEP_TRACE_TIMEOUT_MS"] == ("30" if trace_fault == "late-completion" else "10000")
+        assert env["ASCEND_LAUNCH_BLOCKING"] == ("0" if trace_fault == "late-completion" else "1")
+        if trace_fault == "bad-native-config":
+            log.write("DeepEP kernel trace disabled: DEEPEP_TRACE_POLL_INTERVAL_MS must be a positive integer in milliseconds\n")
+        elif trace_fault == "late-completion":
+            trace = destination / "trace"
+            trace.mkdir()
+            rows = [dict(rank=1, gid=1, op=5, op_count=0, type=kind) for kind in (1, 2)]
+            (trace / "trmt-deepep-trace-1-0-0.txt").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+            )
+        elif trace_fault == "slot-reuse":
+            assert int(command[command.index("--iterations") + 1]) * len(PERF_OPS) > 128
+        for rank in range(args.ep_size):
+            active = trace_fault not in TRACE_STARTUP_FAULTS
+            manifest = dict(rank=rank, precision_passed=True, trace_ring_active=active, trace_comm_id="1" if active else None)
+            (destination / f"rank{rank}.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def check_trace(directory, manifests, worker_args):
+        assert directory == args.output.resolve() / "trace" and worker_args is args
+        validated.extend(m["rank"] for m in manifests)
+
+    monkeypatch.setattr(sys.modules[__name__], "run_npu_process", fake_process)
+    monkeypatch.setattr(sys.modules[__name__], "validate_production_trace", check_trace)
+    reuse_check, corruption_check = [], []
+    monkeypatch.setattr(sys.modules[__name__], "assert_npu_trace_slot_reuse", lambda trace, size: reuse_check.append(size))
+    monkeypatch.setattr(
+        sys.modules[__name__], "assert_npu_trace_corruption_rejected",
+        lambda trace, manifests, options: corruption_check.append(trace),
+    )
+    assert run_npu_trace_fault(args)
+    assert validated == ([] if trace_fault in TRACE_STARTUP_FAULTS else [0, 1])
+    assert reuse_check == ([2] if trace_fault == "slot-reuse" else [])
+    assert corruption_check == ([args.output.resolve() / "trace"] if trace_fault == "invalid-jsonl" else [])
+    assert json.loads((args.output / "fault.json").read_text(encoding="utf-8")) == {
+        "passed": True, "scenario": trace_fault, "ranks": 2,
     }
 
 
@@ -2980,86 +3501,6 @@ def make_python_report(args, trace_enabled):
             ticks["restore_done"] = ticks["stream_exited"] + 2
         rows.append(dict(ordinal=ordinal, ticks_ns=ticks))
     return dict(version=1, samples=rows)
-
-
-@pytest.mark.parametrize("trace_enabled", [False, True])
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("host_entry", [False, True])
-def test_real_dispatch_wrapper_python_probe(monkeypatch, trace_enabled, enabled, host_entry):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-    from deep_ep.backends.direct import elastic as m
-
-    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_MODE", "")
-    monkeypatch.setenv("DEEPEP_TRACE_DIAGNOSTIC_TIMING", "0")
-    monkeypatch.setenv("DEEPEP_CLOS_DISPATCH_HOST_ENTRY", str(int(host_entry)))
-    monkeypatch.setenv("DEEPEP_CLOS_V2_SIMT_LAYOUT", "0")
-    monkeypatch.setattr(m, "load_native_module", lambda: SimpleNamespace(dispatch_host_entry_version=1))
-    module = load_trace_module()
-    native = MetadataNative()
-    b = object.__new__(m.ElasticBuffer)
-    b._destroyed = True  # Avoid real runtime destruction in this Host-only fixture.
-    b._ensure_alive = lambda: None
-    b._validate_handle = lambda h: None
-    b.group = None
-    b.num_max_tokens_per_rank, b.hidden, b.num_topk, b.num_ranks = 32, 6144, 8, 4
-    b.use_fp8_dispatch, b.allow_hybrid_mode, b.num_bytes, b.num_device_aiv = False, True, 100000, 64
-    b._udma_auto_policy = None
-    b._udma_config = SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8)
-    b._communication_stream, b._handle_token = None, object()
-    b.transport, b._use_single_source_combine = "udma", False
-    b._fused_layout_notify = False
-    b.get_buffer_size_hint = lambda *args: 0
-    b._finish_comm_event = lambda *args, **kwargs: "event"
-    b._trace_session = module.KernelTraceSession(native, "comm", 4) if trace_enabled else None
-    for name in ("_validate_dispatch_scope", "_validate_dispatch_tensors", "_record_recv_outputs_on_current_stream"):
-        monkeypatch.setattr(m, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(m, "_get_allocation_stream_id", lambda *args: None)
-    monkeypatch.setattr(m, "_try_record_event", lambda *args: None)
-    monkeypatch.setattr(m, "_use_stream_after_event", lambda *args: nullcontext())
-    x, routes = MetadataTensor(32, 6144), MetadataTensor(32, 8)
-    routes.clone = lambda: routes
-
-    def result(*args):
-        return (x, None, routes, None, [32] * 32, object(), object(), object(), object(), object(), object())
-
-    def fresh(*args):
-        fields = getattr(native.context, "fields", {})
-        assert ("api_call_id" in fields) is trace_enabled
-        return result(), [object() for _ in range(5)]
-
-    b._native = SimpleNamespace(
-        get_dispatch_layout=lambda *args: (object(), None, object(), object()),
-        intranode_dispatch_with_handle=fresh,
-        intranode_dispatch_from_topk=lambda *args: (*fresh(*args), object()),
-        intranode_dispatch_with_plan=result,
-    )
-    if enabled:
-        b._dispatch_python_probe = module.DispatchPythonProbe(2)
-    first = b.dispatch(x, topk_idx=routes, num_experts=128)
-    b.dispatch(x, handle=first[3])  # Cached dispatch must not consume a fresh probe row.
-    second = b.dispatch(x, topk_idx=routes, num_experts=128)
-    assert first[0] is x and second[-1] == "event"
-    assert getattr(native.context, "fields", {}) == {}
-    if enabled:
-        args = npu_parser().parse_args(["--output", "unused", "--warmup", "0", "--windows", "1", "--iterations", "1"])
-        report = validate_python_dispatch_report(b._dispatch_python_probe.take(), args, trace_enabled)
-        assert len(report["samples"]) == 2
-        assert native.templates == (3 if trace_enabled else 0)  # Base + fresh + cached templates.
-        b._dispatch_python_probe = module.DispatchPythonProbe(1)
-
-        def fail(*args):
-            raise RuntimeError("fixture native failure")
-
-        if host_entry:
-            b._native.intranode_dispatch_from_topk = fail
-        else:
-            b._native.intranode_dispatch_with_handle = fail
-        with pytest.raises(RuntimeError, match="fixture native failure"):
-            b.dispatch(x, topk_idx=routes, num_experts=128)
-        assert getattr(native.context, "fields", {}) == {}
-        with pytest.raises(RuntimeError, match="incomplete"):
-            b._dispatch_python_probe.take()
 
 
 @pytest.mark.parametrize("corruption", ["missing", "order", "metadata", "off_metadata"])
@@ -4067,11 +4508,22 @@ def test_npu_metadata_and_overhead(tmp_path):
     assert run_npu_acceptance(args), "not all operations demonstrate <1% overhead; inspect acceptance.json"
 
 
+@pytest.mark.skipif(os.environ.get("DEEPEP_RUN_TRACE_NPU_FAULTS") != "1", reason="opt-in real NPU Trace fault trials")
+@pytest.mark.parametrize("trace_fault", NPU_TRACE_FAULTS)
+def test_npu_trace_fault_on_device(tmp_path, trace_fault):
+    args = npu_parser().parse_args([
+        "--output", str(tmp_path / trace_fault), "--trace-fault", trace_fault,
+        "--warmup", "0", "--windows", "1", "--iterations", "1",
+    ])
+    assert run_npu_trace_fault(args)
+
+
 if __name__ == "__main__":
     arguments = npu_parser().parse_args()
     if arguments.worker:
         npu_worker(arguments)
     elif arguments.npu:
-        sys.exit(0 if run_npu_acceptance(arguments) else 1)
+        run = run_npu_trace_fault if arguments.trace_fault else run_npu_acceptance
+        sys.exit(0 if run(arguments) else 1)
     else:
         raise SystemExit("use --npu, or run this file with pytest for CPU protocol tests")
