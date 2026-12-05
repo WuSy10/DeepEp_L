@@ -332,10 +332,10 @@ def test_blocked_log_write_bounds_queue_and_stop_wait(
     release_writer = threading.Event()
     original_write_log = api_statistics_module._write_log
 
-    def blocked_write(path, text, stop=None):
+    def blocked_write(path, text):
         writer_started.set()
         release_writer.wait(5)
-        return original_write_log(path, text, stop)
+        return original_write_log(path, text)
 
     monkeypatch.setattr(api_statistics_module, "_MAX_PENDING_RECORDS", 3)
     monkeypatch.setattr(api_statistics_module, "_write_log", blocked_write)
@@ -360,16 +360,48 @@ def test_blocked_log_write_bounds_queue_and_stop_wait(
     ]
 
 
+def test_final_write_waits_for_contended_lock(statistics_factory, monkeypatch):
+    attempts = 0
+
+    def contended_flock(_file_descriptor, operation):
+        nonlocal attempts
+        if operation & 4 and attempts == 0:
+            attempts += 1
+            raise BlockingIOError
+
+    monkeypatch.setattr(api_statistics_module, "_write_config", lambda _path: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        SimpleNamespace(
+            LOCK_EX=1,
+            LOCK_UN=2,
+            LOCK_NB=4,
+            flock=contended_flock,
+        ),
+    )
+    monkeypatch.setattr(api_statistics_module, "_LOCK_POLL_INTERVAL_SECONDS", 0.001)
+    statistics = statistics_factory()
+    statistics.record("intranode_dispatch", 7)
+
+    statistics.stop()
+
+    assert attempts == 1
+    assert read_rows(statistics.log_path / "buffer.log") == [
+        ("intranode_dispatch", 1, 7)
+    ]
+
+
 def test_log_write_failure_disables_statistics(statistics_factory, monkeypatch):
     original_write_log = api_statistics_module._write_log
     attempts = 0
 
-    def fail_once(path, text, stop=None):
+    def fail_once(path, text):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise OSError("temporary disk failure")
-        return original_write_log(path, text, stop)
+        return original_write_log(path, text)
 
     monkeypatch.setattr(api_statistics_module, "_write_log", fail_once)
     statistics = statistics_factory(interval="1")

@@ -52,9 +52,7 @@ def _machine_now() -> datetime:
         return datetime.now()
 
 
-def _acquire_write_lock(
-    lock_stream, name: str, timeout: float, stop: Event | None = None
-) -> None:
+def _acquire_write_lock(lock_stream, name: str, timeout: float) -> None:
     import fcntl
 
     deadline = monotonic() + timeout
@@ -69,22 +67,18 @@ def _acquire_write_lock(
                 raise TimeoutError(
                     f"Python API statistics {name} lock timed out"
                 ) from None
-            delay = min(_LOCK_POLL_INTERVAL_SECONDS, remaining)
-            if stop is not None and stop.wait(delay):
-                raise InterruptedError(
-                    f"Python API statistics {name} write cancelled"
-                )
+            from time import sleep
+
+            sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
 
 
-def _write_log(path: Path, text: str, stop: Event | None = None) -> None:
+def _write_log(path: Path, text: str) -> None:
     import fcntl
 
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("a+b") as lock_stream:
-        _acquire_write_lock(
-            lock_stream, "log", _LOCK_WRITE_TIMEOUT_SECONDS, stop
-        )
+        _acquire_write_lock(lock_stream, "log", _LOCK_WRITE_TIMEOUT_SECONDS)
         try:
             encoded = text.encode("utf-8")
             if path.name == "buffer.log" and path.exists():
@@ -197,7 +191,7 @@ class ApiStatistics:
             for api_name, (count, total_ns) in self._cached_totals.items()
         )
         try:
-            _write_log(self.log_path / "buffer.log", text, self._stop)
+            _write_log(self.log_path / "buffer.log", text)
         except Exception:
             self._disable()
             return False
