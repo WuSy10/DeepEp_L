@@ -16,36 +16,16 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# CPU 异常场景索引。原生协议的多个场景共用 test_native_generation_reuse，按编号定位相应断言。
-# 01       关闭同步报错后补扫并关文件       test_production_close_keeps_batches_after_sync_error
-# 02       单个采集源轮询报错               test_poll_drains_other_sources_after_logging_failure
-# 03       日志目录或文件权限错误           test_production_attach_failure_stays_local_under_warning_filter
-# 04       后台线程启动失败后清理和重试     test_production_poll_thread_start_failure
-# 05       完成序号超时后补记               test_native_generation_reuse
-# 06a–06b  非法轮询、超时与槽位配置         test_native_generation_reuse
-# 06c      Trace 元数据版本不匹配           test_metadata_rejects_old_native_extension
-# 06d      EP 组内采集开关不一致            test_trace_group_initialization
-# 06e      诊断模式或接口版本不匹配         test_metadata_only_and_mode_consensus
-# 06f      非法诊断参数                     test_reject_invalid_diagnostic_settings
-# 07       槽位复用后出现旧序号             test_native_generation_reuse
-# 08       关闭与析构同步失败               test_native_generation_reuse
-# 09       原生采集器初始化失败             test_native_generation_reuse
-# 10       Dispatch 原生入口报错            test_real_dispatch_wrapper_python_probe
-# 11       JSONL 内容异常                   test_validate_production_trace
-# 12a      后台扫描期间释放 Buffer          test_production_poll_defers_reentrant_detach
-# 12b      挂载新日志组期间释放旧 Buffer    test_production_attach_defers_reentrant_detach
-
 TRACE_STARTUP_FAULTS = ("bad-log-dir", "thread-start", "bad-native-config")
-# NPU 异常场景按编号排列，同时用作 --trace-fault 选项和 pytest 参数。
 NPU_TRACE_FAULTS = (
-    "bad-log-dir",        # 13 日志目录被普通文件占用
-    "thread-start",       # 14 采集线程启动失败
-    "close-sync",         # 15 退出同步报错
-    "log-write-error",    # 16 部分写入后磁盘空间不足
-    "late-completion",    # 17 真机 kernel 超时后补记完成
-    "bad-native-config",  # 18 原生采集器拒绝非法配置
-    "slot-reuse",         # 19 超过 128 槽位后的采集完整性
-    "invalid-jsonl",      # 20 真机日志副本缺少字段
+    "bad-log-dir",
+    "thread-start",
+    "close-sync",
+    "log-write-error",
+    "late-completion",
+    "bad-native-config",
+    "slot-reuse",
+    "invalid-jsonl",
 )
 
 
@@ -115,7 +95,6 @@ def test_python_monitor_shared_source_and_shutdown(tmp_path, monkeypatch):
     assert not worker.is_alive()
 
 
-# 异常场景 01（CPU，已有）：模拟退出前设备同步超时，验证已完成的日志记录仍会写出。
 @pytest.mark.parametrize("close_kind", ["last-group", "last-source", "shutdown"])
 def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, close_kind):
     from types import SimpleNamespace
@@ -206,7 +185,6 @@ def test_production_close_keeps_batches_after_sync_error(tmp_path, monkeypatch, 
         monitor.shutdown()
 
 
-# 异常场景 02（CPU，已有）：在后台轮询中注入磁盘空间不足异常，验证其他采集器继续轮询。
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_poll_drains_other_sources_after_logging_failure(tmp_path, monkeypatch):
     from types import SimpleNamespace
@@ -250,7 +228,6 @@ def test_poll_drains_other_sources_after_logging_failure(tmp_path, monkeypatch):
         monitor.shutdown()
 
 
-# 异常场景 03（CPU，已有）：模拟打开日志目录或创建新通信组文件时权限不足。
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 @pytest.mark.parametrize("reuse_source", [False, True], ids=["first-source", "shared-source"])
 def test_production_attach_failure_stays_local_under_warning_filter(monkeypatch, reuse_source):
@@ -297,7 +274,6 @@ def test_production_attach_failure_stays_local_under_warning_filter(monkeypatch,
         monitor.shutdown()
 
 
-# 异常场景 04（CPU，新增）：模拟后台线程启动失败，验证已挂载的通信组被清理且可以重试。
 def test_production_poll_thread_start_failure(monkeypatch):
     from types import SimpleNamespace
 
@@ -518,7 +494,6 @@ int main(){
      p.Finish();}
     auto missing=TakeHostDispatchProbe();
     assert(missing.samples[0].notify_done==0 && missing.samples[0].notify_ticks[0]==0);
-    // 异常场景 05（CPU，已有）：等待 AIV 的 done_seq 时只记一次超时，收齐后补记同一 gid 的完成事件。
     for (bool override_timeout : {false, true}) {
         if (override_timeout) setenv("DEEPEP_TRACE_TIMEOUT_MS", "10", 1);
         auto recorder_source = KernelTrace::Open();
@@ -553,7 +528,6 @@ int main(){
         assert(done[0].values.at("gid") == static_cast<int64_t>(ticket.sequence));
         assert(done[0].values.at("start_tick") == 50 && done[0].values.at("end_tick") == 300);
     }
-    // 异常场景 06a（CPU，已有）：拒绝非法轮询间隔与超时值。已打开的采集器沿用初始化时读到的配置。
     setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "0", 1);
     assert(!KernelTrace::Open());
     setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "8", 1);
@@ -622,7 +596,6 @@ int main(){
         auto store=[&](int offset,uint64_t value){
             __atomic_store_n(reinterpret_cast<uint64_t*>(bytes+offset),value,__ATOMIC_RELEASE);
         };
-        // 异常场景 07（CPU，已有）：槽位复用后，忽略上一轮 AIV 的非零 tick 和 done_seq。
         for(int core=0;core<2;++core) {
             store(core*kCoreBytes,900);
             store(core*kCoreBytes+8,999);
@@ -630,7 +603,7 @@ int main(){
         }
         auto launch=sink->Drain(); assert(launch.size()==1 && launch[0].event=="launch");
         store(0,0); store(8,30); store(kLineBytes,ticket.sequence);
-        assert(sink->Drain().empty()); // 第二个 AIV 的 done_seq 仍属于旧一轮。
+        assert(sink->Drain().empty());
         store(kCoreBytes,5);store(kCoreBytes+8,40);
         store(kCoreBytes+kLineBytes,ticket.sequence);
         auto done=sink->Drain();assert(done.size()==1 && done[0].event=="end");
@@ -683,13 +656,11 @@ int main(){
     assert(deferred.back().values.at("dropped")==0);
     assert(deferred.back().values.at("incomplete")==0);
     sink.reset();
-    // 异常场景 06b（CPU，已有）：拒绝空值、超出范围以及带符号或后缀的槽位数。
     for (const char* invalid : {"", "127", "16385", "-1", "512oops"}) {
         setenv("DEEPEP_TRACE_SLOTS", invalid, 1);
         assert(!KernelTrace::Open());
     }
     unsetenv("DEEPEP_TRACE_SLOTS");
-    // 异常场景 08（CPU，已有）：关闭同步和析构各使用 2 秒超时，析构成功确认安全后才释放映射。
     for (bool cleanup_succeeds : {false, true}) {
         sink=KernelTrace::Open(); assert(sink);
         const int timed_sync_calls = mock_timed_sync_calls;
@@ -710,7 +681,6 @@ int main(){
         assert(mock_unregister_calls == unregister_calls + cleanup_succeeds);
         assert(mock_free_host_calls == free_calls + cleanup_succeeds);
     }
-    // 异常场景 09（CPU，新增）：用假 ACL 注入映射注册失败、校准同步返回错误和校准缺少 tick。
     {
         const int free_calls = mock_free_host_calls;
         const int unregister_calls = mock_unregister_calls;
@@ -723,7 +693,6 @@ int main(){
         assert(mock_unregister_calls == unregister_calls);
         assert(mock_timed_sync_calls == timed_sync_calls && mock_stream_sync_calls == stream_sync_calls);
     }
-    // 分别模拟校准流同步报错，以及同步成功但校准 kernel 未写入 tick。
     for (bool stream_sync_fails : {true, false}) {
         const int free_calls = mock_free_host_calls;
         const int unregister_calls = mock_unregister_calls;
@@ -741,7 +710,6 @@ int main(){
     }
     mock_publish_tick = true;
     {
-        // 同一 context 可以重新初始化，退出时正常注销并释放映射。
         const int free_calls = mock_free_host_calls;
         const int unregister_calls = mock_unregister_calls;
         sink=KernelTrace::Open();
@@ -1048,7 +1016,6 @@ def test_metadata_scalar_shape_cache_and_view_lifetime():
     assert dict(saved) == original
 
 
-# 异常场景 06c（CPU，已有）：元数据版本不匹配时，启用采集会明确报错。
 def test_metadata_rejects_old_native_extension():
     native = MetadataNative()
     native.kernel_trace_metadata_version = 1
@@ -1082,7 +1049,6 @@ def test_trace_group_initialization(monkeypatch):
     assert first.fields["buffer_id"] != second.fields["buffer_id"]
     assert proposals[0][1] == comm_id and proposals[1][1] is None
     assert bit_counts == [64]
-    # 异常场景 06d（CPU，已有）：EP 组内开关不一致时拒绝初始化。
     monkeypatch.delenv("DEEPEP_TRACE_RECORDER_ENABLE")
     with pytest.raises(ValueError, match="all EP ranks"):
         module.attach_trace_session(native, None, 1, 2, gather)
@@ -1105,7 +1071,6 @@ def test_metadata_only_and_mode_consensus(monkeypatch):
         pass
     stats = session.diagnostic_stats["fresh_dispatch"]
     assert stats["calls"] == 1 and stats["enter_ns"] > 0 and stats["restore_ns"] > 0
-    # 异常场景 06e（CPU，已有）：拒绝不一致的诊断模式和过旧的诊断接口。
     with pytest.raises(ValueError, match="all EP ranks"):
         module.attach_trace_session(native, None, 0, 1, lambda *items: [(True, "comm", "full", True)])
     native.kernel_trace_diagnostic_version = 3  # Old extension lacks configurable trace capacity.
@@ -1113,7 +1078,6 @@ def test_metadata_only_and_mode_consensus(monkeypatch):
         module.attach_trace_session(native, None, 0, 1, lambda *items: [items[-1]])
 
 
-# 异常场景 06f（CPU，已有）：拒绝非法诊断模式和值。
 @pytest.mark.parametrize("mode,timing", [("bogus", "0"), ("", "1"), ("full", "yes"), ("record_only", "1")])
 def test_reject_invalid_diagnostic_settings(monkeypatch, mode, timing):
     module = load_trace_module()
@@ -1951,7 +1915,6 @@ def validate_production_trace(directory, manifests, args):
                     raise ValueError(f"{log_path}: production trace logger reported failure: {line.strip()}")
 
 
-# 异常场景 19（NPU，新增）：完成记录超过采集器的 128 个槽位，验证实际槽位复用。
 def assert_npu_trace_slot_reuse(trace, ep_size):
     completed_gids = [set() for _ in range(ep_size)]
     for path in trace.rglob("trmt-deepep-trace-*.txt"):
@@ -1965,7 +1928,6 @@ def assert_npu_trace_slot_reuse(trace, ep_size):
             raise AssertionError(f"rank {rank}: slot reuse needs more than 128 completed gids, got {len(gids)}")
 
 
-# 异常场景 20（NPU，新增）：删除真机日志副本的字段，验证校验器拒绝副本且原始日志保持完整。
 def assert_npu_trace_corruption_rejected(trace, manifests, args):
     corrupted_trace = trace.with_name("trace-corrupt")
     shutil.copytree(trace, corrupted_trace)
@@ -2057,7 +2019,6 @@ def test_real_dispatch_wrapper_python_probe(monkeypatch, trace_enabled, enabled,
         assert native.templates == (3 if trace_enabled else 0)  # Base + fresh + cached templates.
         b._dispatch_python_probe = module.DispatchPythonProbe(1)
 
-        # 异常场景 10（CPU，已有）：模拟 Dispatch 原生入口报错，校验元数据恢复和未完成样本拒收。
         def fail(*args):
             raise RuntimeError("fixture native failure")
 
@@ -2109,7 +2070,6 @@ def test_real_dispatch_wrapper_python_probe(monkeypatch, trace_enabled, enabled,
     ],
 )
 def test_validate_production_trace(tmp_path, api_version, corruption, message):
-    # 异常场景 11（CPU，已有）：用合成 JSONL 检查缺字段、错字段、重复事件和缺失完成记录。
     from types import SimpleNamespace
 
     combine_ops = (4,) if api_version == "v1" else (5, 6)
@@ -2230,7 +2190,6 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
             validate_production_trace(directory, manifests, args)
 
 
-# 异常场景 12a（CPU，已有）：模拟后台扫描期间释放 Buffer，验证先写完当前批次再解除挂载。
 @pytest.mark.parametrize("target", [1, 2], ids=["current-source", "next-source"])
 def test_production_poll_defers_reentrant_detach(monkeypatch, target):
     from types import SimpleNamespace
@@ -2314,7 +2273,6 @@ def test_production_poll_defers_reentrant_detach(monkeypatch, target):
         monitor.shutdown()
 
 
-# 异常场景 12b（CPU，已有）：模拟创建新组文件期间释放旧 Buffer，验证旧组延迟解除挂载。
 def test_production_attach_defers_reentrant_detach(monkeypatch):
     from types import SimpleNamespace
 
@@ -2532,7 +2490,6 @@ def test_window_collection_rejects_capacity_overflow(tmp_path, options):
     assert not args.output.exists()
 
 
-# 异常场景 16（NPU，新增）：仅对当前轮转文件注入部分写入和磁盘空间不足，验证按完整日志行回滚。
 def assert_npu_trace_write_failure(trace_entry, comm_id, trace_dir):
     import errno
     from unittest.mock import patch
@@ -2642,7 +2599,6 @@ def npu_worker(args):
             startup_warnings = startup.enter_context(warnings.catch_warnings(record=True))
             warnings.simplefilter("always", RuntimeWarning)
         if trace_fault == "thread-start":
-            # 异常场景 14（NPU，新）：仅让 Trace 后台线程启动报错，业务照常上卡执行。
             start_thread = threading.Thread.start
 
             def start_with_fault(thread):
@@ -2787,15 +2743,14 @@ def npu_worker(args):
         mask = (routes[rank] >= peer * args.experts_per_rank) & (routes[rank] < (peer + 1) * args.experts_per_rank)
         expected[mask.any(1)] += source[mask.any(1)].float()
     for weighted in (False, True):
-        # 异常场景 17（NPU，新增）：让一个 rank 晚提交首次 Combine，观察其他 rank 的真实 kernel 超时与补记完成。
         skewed_combine = trace_fault == "late-completion" and not weighted
         if skewed_combine and rank == 0:
             dist.barrier()
             time.sleep(0.8)
         result = consume(combine(weighted))
         if skewed_combine and rank != 0:
-            dist.barrier()  # 先提交，再通知 rank 0 开始延时。
-            time.sleep(0.2)  # 给后台线程留出扫描仍在等待对端的 kernel 的时间。
+            dist.barrier()
+            time.sleep(0.2)
         torch.npu.synchronize()
         golden._assert_equal("combine payload", result[0], expected.to(torch.bfloat16))
         if weighted:
@@ -2875,7 +2830,6 @@ def npu_worker(args):
             KernelTrace._drain(trace_entry)
             assert_npu_trace_write_failure(trace_entry, manifest["trace_comm_id"], args.output / "trace")
     if trace_fault == "close-sync":
-        # 异常场景 15（NPU，新）：设备完成真实业务后，模拟 Trace 同步返回错误，保留真实日志写入链。
         assert trace_entry is not None
         sync_error = Mock(side_effect=RuntimeError("injected Trace close synchronization failure"))
         source = trace_entry["source"]
@@ -3105,13 +3059,10 @@ def launch_npu_trial(args, destination, mode, diagnostic=False, *, trial_name=No
             env["DEEPEP_TRACE_DIR"] = str(destination / "trace")
     trace_fault = getattr(args, "trace_fault", None)
     if trace_fault:
-        # 异常试次使用固定的采集参数，避免外部配置先于指定的故障生效。
         env.update(DEEPEP_TRACE_POLL_INTERVAL_MS="2", DEEPEP_TRACE_TIMEOUT_MS="10000")
     if trace_fault == "late-completion":
-        # 早提交的 rank 必须先异步返回，才能进入通知 rank 0 的 Host barrier。
         env.update(DEEPEP_TRACE_TIMEOUT_MS="30", ASCEND_LAUNCH_BLOCKING="0")
     elif trace_fault == "bad-native-config":
-        # 异常场景 18（NPU，新增）：给真实采集器传入非法轮询间隔，验证它拒绝启动而业务继续执行。
         env["DEEPEP_TRACE_POLL_INTERVAL_MS"] = "0"
     command = [sys.executable, "-m", "torch.distributed.run"]
     if args.nnodes == 1:
@@ -3189,14 +3140,12 @@ def run_npu_trace_fault(args):
     if args.trace_fault == "late-completion" and args.ep_size < 2:
         raise ValueError("--trace-fault late-completion requires at least two ranks")
     if args.trace_fault == "slot-reuse":
-        # 每轮四种 API 至少各启动一个 kernel，确保单 rank 总启动数超过 128 个槽位。
         args.iterations = max(args.iterations, 128 // len(PERF_OPS) + 1)
     destination = args.output.resolve()
     destination.mkdir(parents=True, exist_ok=False)
     trace = destination / "trace"
     sentinel = "trace path must remain a file\n"
     if args.trace_fault == "bad-log-dir":
-        # 异常场景 13（NPU，新）：用普通文件占据日志目录路径，验证打开失败时业务精度仍通过。
         trace.write_text(sentinel, encoding="utf-8")
 
     launch_npu_trial(args, destination, "production")
