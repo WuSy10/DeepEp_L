@@ -668,9 +668,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     if (traced) {
         const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
         auto scratch = accumulator_ub.ReinterpretCast<uint64_t>();
-        ascend_deepep::trace::PublishTraceTick(line, scratch, trace_start, AscendC::GetSystemCycle());
-        ascend_deepep::trace::PublishTraceTick(line + ascend_deepep::trace::kTraceDoneSeqOffset, scratch,
-                                              tiling.kernel_trace_seq);
+        ascend_deepep::trace::PublishEnd(line, scratch, tiling.kernel_trace_seq, AscendC::GetSystemCycle());
     }
 }
 
@@ -695,7 +693,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     util_set_ffts_config(ffts_addr);
     ascend_deepep::trace::Begin(slot, sequence, cores, start);
     aclshmemx_sync_vec_all();
-    ascend_deepep::trace::Finish(slot, sequence, cores, start);
+    ascend_deepep::trace::Finish(slot, sequence, cores);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void cached_notify_dispatch_kernel_do(

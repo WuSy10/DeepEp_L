@@ -444,9 +444,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     if (traced) {
         const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
         auto scratch = resource.GetBufferByByte<uint64_t>(0);
-        // MTE3_S in the helper completes the payload before publishing done_seq.
-        PublishTraceTick(line, scratch, trace_start, GetSystemCycle());
-        PublishTraceTick(line + ascend_deepep::trace::kTraceDoneSeqOffset, scratch, tiling.kernel_trace_seq);
+        ascend_deepep::trace::PublishEnd(line, scratch, tiling.kernel_trace_seq, GetSystemCycle());
     }
 }
 

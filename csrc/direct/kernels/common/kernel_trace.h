@@ -27,6 +27,22 @@ __aicore__ inline void PublishBegin(uint64_t line, LocalTensor<uint64_t> scratch
     PublishTraceTick(line + kTraceBeginSeqOffset, scratch, sequence);
 }
 
+__aicore__ inline void PublishEnd(uint64_t line, LocalTensor<uint64_t> scratch, uint64_t sequence, uint64_t end)
+{
+    GlobalTensor<uint64_t> output;
+    // Preserve the start tick published at the beginning of this launch.
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(line + sizeof(uint64_t)), 1);
+    output.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    scratch.SetValue(0, end);
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    const DataCopyExtParams copy{1, sizeof(uint64_t), 0, 0, 0};
+    DataCopyPad(output, scratch, copy);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    PublishTraceTick(line + kTraceDoneSeqOffset, scratch, sequence);
+}
+
 __aicore__ inline void Begin(uint64_t slot, uint64_t sequence, uint32_t cores, uint64_t start)
 {
     if (!slot || cores != uint32_t(get_block_num() * get_subblockdim())) return;
@@ -41,7 +57,7 @@ __aicore__ inline void Begin(uint64_t slot, uint64_t sequence, uint32_t cores, u
 // Called after the implementation has consumed its event credits.
 // Reduction may finish with MTE3_V waits: bridge V and stores to the scalar
 // timer before reusing UB. These are local pipeline fences, not collectives.
-__aicore__ inline void Finish(uint64_t slot, uint64_t sequence, uint32_t cores, uint64_t start)
+__aicore__ inline void Finish(uint64_t slot, uint64_t sequence, uint32_t cores)
 {
     if (!slot || cores != uint32_t(get_block_num() * get_subblockdim())) return;
     SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -54,7 +70,6 @@ __aicore__ inline void Finish(uint64_t slot, uint64_t sequence, uint32_t cores, 
     TBuf<TPosition::VECOUT> buffer;
     pipe.InitBuffer(buffer, 32);
     const auto line = slot + uint64_t(core) * kTraceCoreBytes;
-    PublishTraceTick(line, buffer.Get<uint64_t>(), start, end);
-    PublishTraceTick(line + kTraceDoneSeqOffset, buffer.Get<uint64_t>(), sequence);
+    PublishEnd(line, buffer.Get<uint64_t>(), sequence, end);
 }
 }
