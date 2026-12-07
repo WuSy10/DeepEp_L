@@ -23,7 +23,7 @@
 
 namespace ascend_deepep::trace {
 namespace {
-constexpr size_t kSlotBytes = platform::kMaxNumAiv * kCoreBytes;
+constexpr size_t kSlotBytes = platform::kMaxNumAiv * kTraceCoreBytes;
 constexpr int64_t kNsPerMs = 1'000'000;
 constexpr int32_t kTraceSyncTimeoutMs = 2000;
 constexpr std::array<std::string_view, KernelOpCounters::kCount> kRecorderKernelNames{
@@ -145,8 +145,9 @@ void AppendProductionRecord(std::string& jsonl, const TraceRecord& record, std::
         return it->second;
     };
     const bool completed = record.event == "end";
+    const auto start_tick = value("start_tick");
     jsonl += "{\"type\":";
-    jsonl += completed ? '2' : '1';
+    jsonl += completed ? '2' : (start_tick ? '1' : '3');
     const auto field = [&](const char* name, std::string_view json) {
         jsonl += ",\"";
         jsonl += name;
@@ -186,10 +187,10 @@ void AppendProductionRecord(std::string& jsonl, const TraceRecord& record, std::
     field("stream", handle ? std::to_string(*handle) : "null");
     field("comm_id", comm_id);
     time("launch_time", value("launch_ns"));
-    time("start_time", completed ? value("start_ns") : std::nullopt);
+    time("start_time", value("start_ns"));
     time("end_time", completed ? value("end_ns") : std::nullopt);
     number("elapsed_ns", completed ? value("elapsed_ns") : std::nullopt);
-    number("start_tick", completed ? value("start_tick") : std::nullopt);
+    number("start_tick", start_tick);
     number("end_tick", completed ? value("end_tick") : std::nullopt);
     jsonl += "}\n";
 }
@@ -335,9 +336,9 @@ void ConfigureHostDispatchProbe(std::size_t capacity, int (*gil_state)(), bool d
     if (device_timing && capacity) {
         device = std::make_unique<NotifyProbeMemory>();
         Check(aclrtGetCurrentContext(&device->context), "notify probe context");
-        Check(aclrtMallocHost(&device->host, capacity * kCoreBytes), "allocate notify probe");
-        std::memset(device->host, 0, capacity * kCoreBytes);
-        Check(aclrtHostRegister(device->host, capacity * kCoreBytes, ACL_HOST_REGISTER_MAPPED, &device->mapped),
+        Check(aclrtMallocHost(&device->host, capacity * kNotifyProbeBytes), "allocate notify probe");
+        std::memset(device->host, 0, capacity * kNotifyProbeBytes);
+        Check(aclrtHostRegister(device->host, capacity * kNotifyProbeBytes, ACL_HOST_REGISTER_MAPPED, &device->mapped),
               "map notify probe");
     }
     host_probe.samples.clear();
@@ -360,7 +361,7 @@ HostDispatchReport TakeHostDispatchProbe()
         for (auto& sample : host_probe.samples) {
             if (!sample.notify_sequence) continue;
             const auto* line = reinterpret_cast<const uint64_t*>(
-                static_cast<const uint8_t*>(host_probe.device->host) + (sample.ordinal - 1) * kCoreBytes);
+                static_cast<const uint8_t*>(host_probe.device->host) + (sample.ordinal - 1) * kNotifyProbeBytes);
             sample.notify_done = __atomic_load_n(line + kNotifyProbeDoneOffset / sizeof(uint64_t), __ATOMIC_ACQUIRE);
             if (sample.notify_done == sample.notify_sequence)
                 std::copy_n(line, sample.notify_ticks.size(), sample.notify_ticks.begin());
@@ -378,7 +379,7 @@ uint64_t HostDispatchProbe::NotifyAddress()
     if (!enabled_ || !host_probe.device || sample_.ordinal > host_probe.capacity) return 0;
     sample_.notify_sequence = sample_.ordinal;
     sample_.notify_address = reinterpret_cast<uint64_t>(host_probe.device->mapped) +
-                             (sample_.ordinal - 1) * kCoreBytes;
+                             (sample_.ordinal - 1) * kNotifyProbeBytes;
     return sample_.notify_address;
 }
 
@@ -551,9 +552,9 @@ std::vector<TraceRecord> KernelTrace::Drain(bool closing, bool recorder)
         uint64_t first = std::numeric_limits<uint64_t>::max(), last = 0;
         bool ready = true;
         for (uint32_t core = 0; core < slot.cores; ++core) {
-            auto* line = base + core * kCoreBytes;
+            auto* line = base + core * kTraceCoreBytes;
             const auto sequence = __atomic_load_n(
-                reinterpret_cast<uint64_t*>(line + kLineBytes), __ATOMIC_ACQUIRE);
+                reinterpret_cast<uint64_t*>(line + kTraceDoneSeqOffset), __ATOMIC_ACQUIRE);
             if (sequence != slot.sequence) {
                 ready = false;
                 break;
@@ -568,6 +569,19 @@ std::vector<TraceRecord> KernelTrace::Drain(bool closing, bool recorder)
                 poll_ns - slot.submit_steady_ns >= timeout_ns) {
                 record = DescribeSlot(slot);
                 record.event = "timeout";
+                first = std::numeric_limits<uint64_t>::max();
+                for (uint32_t core = 0; core < slot.cores; ++core) {
+                    auto* line = base + core * kTraceCoreBytes;
+                    const auto sequence = __atomic_load_n(
+                        reinterpret_cast<uint64_t*>(line + kTraceBeginSeqOffset), __ATOMIC_ACQUIRE);
+                    if (sequence != slot.sequence) continue;
+                    const auto start = __atomic_load_n(reinterpret_cast<uint64_t*>(line), __ATOMIC_RELAXED);
+                    first = std::min(first, start);
+                }
+                if (first != std::numeric_limits<uint64_t>::max()) {
+                    record.values["start_tick"] = static_cast<int64_t>(first);
+                    record.values["start_ns"] = offset_ns_ + static_cast<int64_t>(first);
+                }
                 records.push_back(std::move(record));
                 slot.logged_timeout = true;
             }

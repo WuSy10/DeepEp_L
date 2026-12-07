@@ -515,7 +515,7 @@ int main(){
         HostDispatchProbe p(0,false);
         auto address=p.NotifyAddress();
         if (i==0) first_address=address;
-        else assert(address-first_address==kCoreBytes);
+        else assert(address-first_address==kNotifyProbeBytes);
         auto* ticks=reinterpret_cast<uint64_t*>(address);
         ticks[0]=10; ticks[1]=20; ticks[2]=30; ticks[3]=40;
         ticks[4]=7; ticks[12]=1;
@@ -537,39 +537,70 @@ int main(){
      p.Finish();}
     auto missing=TakeHostDispatchProbe();
     assert(missing.samples[0].notify_done==0 && missing.samples[0].notify_ticks[0]==0);
+    constexpr auto done_word = kTraceDoneSeqOffset / sizeof(uint64_t);
+    constexpr auto begin_word = kTraceBeginSeqOffset / sizeof(uint64_t);
+    const char* comm_id = "18446744073709551615";
     for (bool override_timeout : {false, true}) {
         if (override_timeout) setenv("DEEPEP_TRACE_TIMEOUT_MS", "10", 1);
         auto recorder_source = KernelTrace::Open();
         assert(recorder_source && recorder_source->PollIntervalMs() == 2);
         assert(!recorder_source->Reserve(0, 1, 2, "dispatch", "direct_dispatch_udma_kernel").address);
         auto root = std::make_shared<TraceMetadata>();
-        root->labels["comm_id"] = "18446744073709551615";
+        root->labels["comm_id"] = comm_id;
         root->op_counters = std::make_shared<KernelOpCounters>();
         auto meta = MakeCallMetadata(root, 12, 13, 4);
         ScopedTraceMetadata scope(meta);
-        auto ticket = recorder_source->Reserve(0, 1, 2, "dispatch", "direct_dispatch_udma_kernel");
+        auto ticket = recorder_source->Reserve(0, 1, 3, "dispatch", "direct_dispatch_udma_kernel");
         assert(ticket.address);
         auto* first = reinterpret_cast<uint64_t*>(ticket.address);
-        auto* second = reinterpret_cast<uint64_t*>(ticket.address + kCoreBytes);
-        first[0] = 100; first[1] = 200; first[kLineBytes/sizeof(uint64_t)] = ticket.sequence;
-        second[0] = 50; second[1] = 300; second[kLineBytes/sizeof(uint64_t)] = ticket.sequence + 1;
+        auto* second = reinterpret_cast<uint64_t*>(ticket.address + kTraceCoreBytes);
+        auto* third = reinterpret_cast<uint64_t*>(ticket.address + 2 * kTraceCoreBytes);
+        first[0] = 25; first[begin_word] = ticket.sequence - 1;
+        second[0] = 100; second[begin_word] = ticket.sequence;
+        third[0] = 50; third[begin_word] = ticket.sequence;
         recorder_source->Submit(ticket, 1000, 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        auto pending = recorder_source->Drain(false, true);
+        auto pending = recorder_source->DrainProductionBatches(0);
         if (override_timeout) {
-            assert(pending.size() == 1 && pending[0].event == "timeout");
-            assert(pending[0].values.at("gid") == static_cast<int64_t>(ticket.sequence));
-            assert(pending[0].values.at("op") == 2 && pending[0].values.at("op_count") == 0);
-            assert(pending[0].values.at("dispatch_count") == 4 && !pending[0].values.count("start_tick"));
+            assert(pending.size() == 1);
+            std::cout << pending.at(comm_id);
         } else {
             assert(pending.empty());
         }
-        assert(recorder_source->Drain(false, true).empty());
-        second[kLineBytes/sizeof(uint64_t)] = ticket.sequence;
+        assert(recorder_source->DrainProductionBatches(0).empty());
+        first[1] = 300; first[done_word] = ticket.sequence;
+        second[1] = 200; second[done_word] = ticket.sequence;
+        third[1] = 250; third[done_word] = ticket.sequence;
         auto done = recorder_source->Drain(false, true);
         assert(done.size() == 1 && done[0].event == "end");
         assert(done[0].values.at("gid") == static_cast<int64_t>(ticket.sequence));
-        assert(done[0].values.at("start_tick") == 50 && done[0].values.at("end_tick") == 300);
+        assert(done[0].values.at("start_tick") == 25 && done[0].values.at("end_tick") == 300);
+        if (!override_timeout) continue;
+
+        const auto remaining_slots = recorder_source->Calibration().values.at("slots") - 1;
+        for (int i = 0; i < remaining_slots; ++i) {
+            auto other = recorder_source->Reserve(0, 1, 1, "dispatch", "direct_dispatch_udma_kernel");
+            assert(other.address);
+            auto* words = reinterpret_cast<uint64_t*>(other.address);
+            words[0] = 100; words[1] = 200; words[done_word] = other.sequence;
+            recorder_source->Submit(other, 1000, 0);
+        }
+        assert(recorder_source->Drain(false, true).size() == static_cast<size_t>(remaining_slots));
+        auto reused = recorder_source->Reserve(0, 1, 3, "notify_dispatch", "notify_dispatch_kernel");
+        assert(reused.address == ticket.address && reused.sequence != ticket.sequence);
+        recorder_source->Submit(reused, 1000, 0);
+        auto ready = recorder_source->Reserve(0, 1, 1, "dispatch", "direct_dispatch_udma_kernel");
+        assert(ready.address);
+        auto* words = reinterpret_cast<uint64_t*>(ready.address);
+        words[0] = 100; words[1] = 200; words[done_word] = ready.sequence;
+        recorder_source->Submit(ready, 1000, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::cout << recorder_source->DrainProductionBatches(0).at(comm_id);
+        assert(recorder_source->DrainProductionBatches(0).empty());
+        first[0] = 75; first[1] = 500; first[done_word] = reused.sequence;
+        second[0] = 90; second[1] = 525; second[done_word] = reused.sequence;
+        third[0] = 85; third[1] = 510; third[done_word] = reused.sequence;
+        std::cout << recorder_source->DrainProductionBatches(0).at(comm_id);
     }
     setenv("DEEPEP_TRACE_POLL_INTERVAL_MS", "0", 1);
     assert(!KernelTrace::Open());
@@ -591,7 +622,7 @@ int main(){
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         assert(recorder_source->Drain(false, true).empty());
         auto* ticks = reinterpret_cast<uint64_t*>(ticket.address);
-        ticks[0] = 100; ticks[1] = 200; ticks[kLineBytes/sizeof(uint64_t)] = ticket.sequence;
+        ticks[0] = 100; ticks[1] = 200; ticks[done_word] = ticket.sequence;
         auto done = recorder_source->Drain(false, true);
         assert(done.size() == 1 && done[0].event == "end");
     }
@@ -640,15 +671,15 @@ int main(){
             __atomic_store_n(reinterpret_cast<uint64_t*>(bytes+offset),value,__ATOMIC_RELEASE);
         };
         for(int core=0;core<2;++core) {
-            store(core*kCoreBytes,900);
-            store(core*kCoreBytes+8,999);
-            store(core*kCoreBytes+kLineBytes,ticket.sequence-1);
+            store(core*kTraceCoreBytes,900);
+            store(core*kTraceCoreBytes+8,999);
+            store(core*kTraceCoreBytes+kTraceDoneSeqOffset,ticket.sequence-1);
         }
         auto launch=sink->Drain(); assert(launch.size()==1 && launch[0].event=="launch");
-        store(0,0); store(8,30); store(kLineBytes,ticket.sequence);
+        store(0,0); store(8,30); store(kTraceDoneSeqOffset,ticket.sequence);
         assert(sink->Drain().empty());
-        store(kCoreBytes,5);store(kCoreBytes+8,40);
-        store(kCoreBytes+kLineBytes,ticket.sequence);
+        store(kTraceCoreBytes,5);store(kTraceCoreBytes+8,40);
+        store(kTraceCoreBytes+kTraceDoneSeqOffset,ticket.sequence);
         auto done=sink->Drain();assert(done.size()==1 && done[0].event=="end");
         assert(done[0].op_name==ops[kind] && done[0].kernel_name==kernels[kind]);
         assert(done[0].values.at("api_call_id")==round+1);
@@ -672,7 +703,7 @@ int main(){
             auto* p=reinterpret_cast<uint64_t*>(t.address);
             __atomic_store_n(p,uint64_t{10},__ATOMIC_RELEASE);
             __atomic_store_n(p+1,uint64_t{20},__ATOMIC_RELEASE);
-            __atomic_store_n(reinterpret_cast<uint64_t*>(t.address+kLineBytes),t.sequence,__ATOMIC_RELEASE);
+            __atomic_store_n(reinterpret_cast<uint64_t*>(t.address+kTraceDoneSeqOffset),t.sequence,__ATOMIC_RELEASE);
         }
         assert(sink->Drain().size()==240); // Collect only at the boundary; wrap the 128-slot ring next window.
     }
@@ -691,7 +722,7 @@ int main(){
         auto* p=reinterpret_cast<uint64_t*>(t.address);
         __atomic_store_n(p,uint64_t{10},__ATOMIC_RELEASE);
         __atomic_store_n(p+1,uint64_t{20},__ATOMIC_RELEASE);
-        __atomic_store_n(reinterpret_cast<uint64_t*>(t.address+kLineBytes),t.sequence,__ATOMIC_RELEASE);
+        __atomic_store_n(reinterpret_cast<uint64_t*>(t.address+kTraceDoneSeqOffset),t.sequence,__ATOMIC_RELEASE);
     }
     auto deferred=sink->Drain(true);
     assert(deferred.size()==601);
@@ -786,7 +817,17 @@ int main(){
     )
     monkeypatch.delenv("DEEPEP_TRACE_SLOTS", raising=False)
     result = subprocess.run([str(binary)], check=True, timeout=20, capture_output=True, text=True)
-    encoded = json.loads(result.stdout)
+    started, unconfirmed, completed, late_completion, encoded = map(json.loads, result.stdout.splitlines())
+    assert (started["type"], started["op"], started["op_count"], started["dispatch_count"]) == (1, 2, 0, 4)
+    assert len(started) == 22 and started["start_tick"] == 50 and started["start_time"] is not None
+    assert (unconfirmed["type"], unconfirmed["op"]) == (3, 0)
+    assert len(unconfirmed) == 17 and unconfirmed["start_tick"] is None and unconfirmed["start_time"] is None
+    for timeout in (started, unconfirmed):
+        assert timeout["launch_time"] is not None
+        assert all(timeout[key] is None for key in ("end_time", "end_tick", "elapsed_ns"))
+    assert (completed["type"], completed["start_tick"], completed["end_tick"]) == (2, 100, 200)
+    assert (late_completion["type"], late_completion["gid"]) == (2, unconfirmed["gid"])
+    assert (late_completion["start_tick"], late_completion["end_tick"]) == (75, 525)
     assert encoded["large"] == 9223372036854775807
     assert encoded["escaped"] == 'quote"\\\n\t'
 
@@ -1822,7 +1863,8 @@ def validate_production_trace(directory, manifests, args):
 
     microsecond = timedelta(microseconds=1)
     local_epoch = datetime(1970, 1, 1, 8)
-    device_fields = {"start_time", "end_time", "elapsed_ns", "start_tick", "end_tick"}
+    end_fields = {"end_time", "elapsed_ns", "end_tick"}
+    device_fields = {"start_time", "start_tick"} | end_fields
     metadata_fields = {
         "gid", "op", "op_count", "dispatch_count", "bus_id", "rank", "num_sms",
         "pid", "stream", "comm_id", "launch_time",
@@ -1855,7 +1897,7 @@ def validate_production_trace(directory, manifests, args):
                     if not isinstance(row, dict):
                         raise ValueError(f"{location}: invalid production trace schema")
                     op, kind = row.get("op"), row.get("type")
-                    if type(op) is not int or op not in range(10) or type(kind) is not int or kind not in (1, 2):
+                    if type(op) is not int or op not in range(10) or type(kind) is not int or kind not in (1, 2, 3):
                         raise ValueError(f"{location}: invalid production trace op or type")
                     shape_fields = expected_shape.keys() if op not in short_ops else set()
                     if set(row) != common_fields | shape_fields:
@@ -1882,25 +1924,30 @@ def validate_production_trace(directory, manifests, args):
                     if by_bus.setdefault(device, rank) != rank or bus_by_rank.setdefault(rank, device) != device:
                         raise ValueError(f"{location}: production trace bus/rank mismatch")
                     wall_time(row["launch_time"], location)
-                    if kind == 1:
+                    if kind == 3:
                         if any(row[key] is not None for key in device_fields):
-                            raise ValueError(f"{location}: production trace timeout has device timing")
+                            raise ValueError(f"{location}: production trace launch timeout has device timing")
                     else:
-                        start, end, elapsed = (row[k] for k in ("start_tick", "end_tick", "elapsed_ns"))
-                        if (
-                            any(type(value) is not int for value in (start, end, elapsed))
-                            or not 0 <= start <= end
-                            or elapsed != end - start
-                        ):
+                        start = row["start_tick"]
+                        if type(start) is not int or start < 0:
                             raise ValueError(f"{location}: invalid production trace device ticks")
                         start_wall = wall_time(row["start_time"], location)
-                        end_wall = wall_time(row["end_time"], location)
-                        wall_elapsed = (end_wall - start_wall) // microsecond
-                        if wall_elapsed not in {elapsed // 1000, (elapsed + 999) // 1000}:
-                            raise ValueError(f"{location}: inconsistent production trace device wall time")
                         start_offset = ((start_wall - local_epoch) // microsecond) * 1000 - start
-                        end_offset = ((end_wall - local_epoch) // microsecond) * 1000 - end
-                        low, high = max(start_offset, end_offset), min(start_offset, end_offset) + 999
+                        low, high = start_offset, start_offset + 999
+                        if kind == 1:
+                            if any(row[key] is not None for key in end_fields):
+                                raise ValueError(f"{location}: production trace begin timeout has end timing")
+                        else:
+                            end, elapsed = row["end_tick"], row["elapsed_ns"]
+                            if type(end) is not int or type(elapsed) is not int or end < start or elapsed != end - start:
+                                raise ValueError(f"{location}: invalid production trace device ticks")
+                            end_wall = wall_time(row["end_time"], location)
+                            wall_elapsed = (end_wall - start_wall) // microsecond
+                            if wall_elapsed not in {elapsed // 1000, (elapsed + 999) // 1000}:
+                                raise ValueError(f"{location}: inconsistent production trace device wall time")
+                            end_offset = ((end_wall - local_epoch) // microsecond) * 1000 - end
+                            low, high = max(low, end_offset), min(high, end_offset + 999)
+                            completed[rank][op].append((row["op_count"], row["dispatch_count"]))
                         if rank in clock_offsets:
                             previous_low, previous_high = clock_offsets[rank]
                             low, high = max(low, previous_low), min(high, previous_high)
@@ -1909,11 +1956,10 @@ def validate_production_trace(directory, manifests, args):
                                 f"{location}: inconsistent production trace calibration offset for rank {rank}"
                             )
                         clock_offsets[rank] = (low, high)
-                        completed[rank][op].append((row["op_count"], row["dispatch_count"]))
 
                     metadata = {key: row[key] for key in metadata_fields | shape_fields}
                     first, kinds = seen.setdefault((rank, gid), (metadata, set()))
-                    if first != metadata or kind in kinds:
+                    if first != metadata or kind in kinds or (kind != 2 and kinds & {1, 3}):
                         raise ValueError(f"{location}: mismatched or duplicate production trace record")
                     kinds.add(kind)
 
@@ -2092,6 +2138,11 @@ def test_real_dispatch_wrapper_python_probe(monkeypatch, trace_enabled, enabled,
         ("v2", "unpaired", "without completion"),
         ("v2", "mismatched_timeout", "mismatched"),
         ("v2", "duplicate_event", "duplicate production trace record"),
+        ("v2", "two_timeout_types", "duplicate production trace record"),
+        ("v2", "begin_timeout_missing_tick", "device ticks"),
+        ("v2", "begin_timeout_end_tick", "begin timeout has end timing"),
+        ("v2", "begin_timeout_bad_offset", "calibration offset"),
+        ("v2", "launch_timeout_start_tick", "launch timeout has device timing"),
         ("v2", "zero_counts", "op_count"),
         ("v2", "zero_dispatch_counts", "dispatch_count"),
         ("v2", "wrong_dispatch_association", "dispatch_count"),
@@ -2172,7 +2223,12 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
         for _ in range(2 * per_kind):
             for op in combine_ops:
                 record(op, 0)
-        timeout = dict(rows[0], type=1, start_time=None, end_time=None, elapsed_ns=None, start_tick=None, end_tick=None)
+        begin_timeout = dict(
+            rows[0], type=1, start_time="2026-11-12 15:29:04.967559" if rank == 0 else "2026-11-12 15:29:04.967561",
+            start_tick=121000, end_time=None, elapsed_ns=None, end_tick=None,
+        )
+        launch_timeout = dict(begin_timeout, type=3, start_time=None, start_tick=None)
+        timeouts = [begin_timeout if rank == 0 else launch_timeout]
         if rank == 0:
             if corruption == "missing_completion":
                 rows.pop()
@@ -2193,9 +2249,20 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
                     start_time="2026-11-13 15:29:04.967558", end_time="2026-11-13 15:29:04.967564"
                 )
             elif corruption == "mismatched_timeout":
-                timeout["stream"] += 1
+                begin_timeout["stream"] += 1
             elif corruption == "duplicate_event":
                 rows.append(dict(rows[0]))
+            elif corruption == "two_timeout_types":
+                timeouts.append(launch_timeout)
+            elif corruption == "begin_timeout_missing_tick":
+                begin_timeout["start_tick"] = None
+            elif corruption == "begin_timeout_end_tick":
+                begin_timeout["end_tick"] = 126000
+            elif corruption == "begin_timeout_bad_offset":
+                begin_timeout["start_time"] = "2026-11-12 15:29:04.967555"
+            elif corruption == "launch_timeout_start_tick":
+                launch_timeout["start_tick"] = 121000
+                timeouts = [launch_timeout]
             elif corruption in ("zero_counts", "zero_dispatch_counts"):
                 for row in rows:
                     row["dispatch_count"] = 0
@@ -2218,7 +2285,9 @@ def test_validate_production_trace(tmp_path, api_version, corruption, message):
             "".join(json.dumps(row) + "\n" for row in reversed(rows)), encoding="utf-8"
         )
         if corruption != "no_timeout":
-            (trace_dir / f"{stem}7.txt").write_text(json.dumps(timeout) + "\n", encoding="utf-8")
+            (trace_dir / f"{stem}7.txt").write_text(
+                "".join(json.dumps(timeout) + "\n" for timeout in timeouts), encoding="utf-8"
+            )
 
     for node, trace_dir in enumerate(trace_dirs):
         dropped = corruption == "dropped" or (corruption == "peer_dropped" and node == 1)
@@ -3169,7 +3238,7 @@ def assert_npu_trace_late_completion(trace, api_version):
                 if row["rank"] != 0 and row["op"] == combine_op and row["op_count"] == 0:
                     events.setdefault((row["rank"], row["gid"]), []).append(row["type"])
     if not any(kinds == [1, 2] for kinds in events.values()):
-        raise AssertionError(f"op {combine_op}: no first Combine recorded a timeout followed by completion: {events}")
+        raise AssertionError(f"op {combine_op}: no first Combine recorded a begin timeout and completion: {events}")
 
 
 def run_npu_trace_fault(args):

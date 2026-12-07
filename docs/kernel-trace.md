@@ -50,9 +50,10 @@ python -u benchmarks/clos/bench_v2_bandwidth.py \
 | `type` | 含义 |
 | --- | --- |
 | `2` | 所有参与 AIV 的完成序号已收齐，记录包含设备起止时间和耗时。 |
-| `1` | 后台扫描时已到超时阈值，完成序号仍未收齐。`start_time`、`end_time`、`elapsed_ns`、`start_tick` 和 `end_tick` 均为 `null`。 |
+| `1` | 已超时，且至少有一个参与 AIV 已开始执行。`start_tick` 取本次扫描确认的 AIV 中最早的开始 tick，`start_time` 为对应墙钟。`end_time`、`end_tick` 和 `elapsed_ns` 为 `null`。 |
+| `3` | 已超时，Host 的启动封装已正常返回，后台尚未确认任何参与 AIV 已开始执行。所有设备时间字段为 `null`。 |
 
-一次 kernel 启动最多写一条超时记录。采集器会继续等，同一次启动后来完成时，用同一个 `gid` 补写 `type=2`。查找时在同一主机、通信组、设备和进程的日志中匹配 `gid`。
+后台只有在达到超时阈值且尚未收齐完成序号时才检查开始序号。一次 kernel 启动最多写一条 `type=1` 或 `type=3`，采集器会继续等待完成。同一次启动后来完成时，用同一个 `gid` 补写 `type=2`，此时的 `start_tick` 取所有参与 AIV 中最早的值。查找时在同一主机、通信组、设备和进程的日志中匹配 `gid`。
 
 下面是一条 Dispatch 通信完成记录。`op=2` 表示 Dispatch 通信，设备执行区间约为 536.15 µs。
 
@@ -68,7 +69,7 @@ python -u benchmarks/clos/bench_v2_bandwidth.py \
 | `type` / `gid` / `op` / `op_count` | 事件类型 / 进程内 kernel 启动序号，从 1 开始 / kernel 编号 / 本 rank 在当前通信组内同类 kernel 的启动计数，从 0 开始。 |
 | `dispatch_count` | 本 rank 的 Python Dispatch 调用计数，从 0 开始，fresh 和 cached 各计一次。同一次 Dispatch 的 Notify 和通信 kernel 共享此值。Combine 沿用 handle 关联的原始 fresh Dispatch 计数，缺失时为 `null`。 |
 | `launch_time` / `start_time` / `end_time` | Host 提交前的墙钟 / 设备最早开始和最晚结束的参考墙钟。时间显示为 UTC+8。 |
-| `elapsed_ns` / `start_tick` / `end_tick` | 设备执行耗时（ns） / 参与 AIV 中最早的开始 tick / 最晚的结束 tick。 |
+| `elapsed_ns` / `start_tick` / `end_tick` | 设备执行耗时（ns） / 已确认开始的参与 AIV 中最早的开始 tick / 参与 AIV 中最晚的结束 tick。 |
 | `num_sms` | 本次实际参与的 AIV 数。 |
 | `ep_size` / `hidden_size` / `num_experts` / `num_tokens` / `topk` | EP 组大小 / 输入特征维度 / EP 组专家总数 / 本 rank 的原始 Dispatch 输入 token 数 / 每个 token 的 top-k 专家槽位数。 |
 

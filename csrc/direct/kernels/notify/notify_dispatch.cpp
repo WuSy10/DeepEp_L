@@ -106,10 +106,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
 
     const int32_t core_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     const bool notify_probe = tiling.notify_probe_slot != 0 && core_idx == 0;
-    const uint64_t trace_start = (tiling.kernel_trace_slot || notify_probe) ? AscendC::GetSystemCycle() : 0;
+    const int32_t core_num = get_block_num() * get_subblockdim();
+    const bool traced = tiling.kernel_trace_slot && uint32_t(core_num) == tiling.block_dim;
+    const uint64_t trace_start = (traced || notify_probe) ? AscendC::GetSystemCycle() : 0;
     uint64_t probe_sync_ns[8] = {}, probe_sync_calls[8] = {};
     uint64_t probe_sync_begin = 0;
-    const int32_t core_num = get_block_num() * get_subblockdim();
     const int32_t rank = static_cast<int32_t>(tiling.rank);
     const int32_t world_size = static_cast<int32_t>(tiling.world_size);
     const int32_t num_tokens = static_cast<int32_t>(tiling.num_tokens);
@@ -157,6 +158,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
 
     ascend_deepep::UbWorkspace resource;
     AscendC::LocalTensor<int32_t> accumulator_ub = resource.template GetBufferByByte<int32_t>(0);
+    if (traced) {
+        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
+        ascend_deepep::trace::PublishBegin(line, accumulator_ub.ReinterpretCast<uint64_t>(),
+                                          tiling.kernel_trace_seq, trace_start);
+    }
     AscendC::LocalTensor<int32_t> temporary_ub =
         resource.template GetBufferByByte<int32_t>(kMaxVectorTileElems * kNotifyInt32Bytes);
     AscendC::LocalTensor<uint8_t> route_row_ub = resource.template GetBufferByByte<uint8_t>(kRouteRowUbOffset);
@@ -659,11 +665,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         ascend_deepep::BuildDispatchPlan(resource, is_token_in_rank, dispatch_plan, send_head, tiling, core_idx);
     }
     // Metadata packing is owned by dispatch after its payload submission.
-    if (tiling.kernel_trace_slot && uint32_t(core_num) == tiling.block_dim) {
-        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kCoreBytes;
+    if (traced) {
+        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
         auto scratch = accumulator_ub.ReinterpretCast<uint64_t>();
         ascend_deepep::trace::PublishTraceTick(line, scratch, trace_start, AscendC::GetSystemCycle());
-        ascend_deepep::trace::PublishTraceTick(line + ascend_deepep::trace::kLineBytes, scratch, tiling.kernel_trace_seq);
+        ascend_deepep::trace::PublishTraceTick(line + ascend_deepep::trace::kTraceDoneSeqOffset, scratch,
+                                              tiling.kernel_trace_seq);
     }
 }
 
@@ -686,6 +693,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     const uint64_t start = slot ? AscendC::GetSystemCycle() : 0;
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
+    ascend_deepep::trace::Begin(slot, sequence, cores, start);
     aclshmemx_sync_vec_all();
     ascend_deepep::trace::Finish(slot, sequence, cores, start);
 }

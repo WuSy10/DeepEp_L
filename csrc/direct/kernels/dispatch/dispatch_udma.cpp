@@ -76,6 +76,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     // Slot capacity and Host completion both use the launched AIV count.
     const bool traced = tiling.kernel_trace_slot && uint32_t(core_num) == tiling.block_dim;
     const uint64_t trace_start = traced ? AscendC::GetSystemCycle() : 0;
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     Trace trace(tiling.dispatch_device_trace);
     trace.Set(Trace::Version, 2);
     trace.Set(Trace::Rank, tiling.rank);
@@ -441,11 +442,11 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     }
     trace.Save(resource, core_idx);
     if (traced) {
-        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kCoreBytes;
+        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
         auto scratch = resource.GetBufferByByte<uint64_t>(0);
         // MTE3_S in the helper completes the payload before publishing done_seq.
         PublishTraceTick(line, scratch, trace_start, GetSystemCycle());
-        PublishTraceTick(line + ascend_deepep::trace::kLineBytes, scratch, tiling.kernel_trace_seq);
+        PublishTraceTick(line + ascend_deepep::trace::kTraceDoneSeqOffset, scratch, tiling.kernel_trace_seq);
     }
 }
 
