@@ -302,6 +302,11 @@ class MachineSelector(type):
         return signature.replace(parameters=list(signature.parameters.values())[1:])
 
     def __instancecheck__(cls, instance):
+        if cls.__name__ == "EPBuffer":
+            # Direct exports EPBuffer before any topology adapter is imported.
+            direct_ep = sys.modules.get("deep_ep.backends.direct.ep")
+            if type(instance) is getattr(direct_ep, "EPBuffer", None):
+                return True
         for name in ("deep_ep.backends.direct.api", "deep_ep.backends.global_clos", "deep_ep.backends.mesh_pcie"):
             module = sys.modules.get(name)
             if module is not None and type(instance) is module.buffer_class(cls.__name__):
@@ -311,6 +316,14 @@ class MachineSelector(type):
 
 class HandleSelector(type):
     def __instancecheck__(cls, instance):
+        # The public handle recognizes V2.6 handles from either backend.
+        for name in ("deep_ep.backends.direct.ep", "deep_ep.backends.mesh_clos.ep"):
+            handle_type = getattr(sys.modules.get(name), "EPHandle", None)
+            if handle_type is not None and issubclass(type(instance), handle_type):
+                return True
+        if cls.__module__ == "deep_ep.backends.mesh_clos.ep":
+            return super().__instancecheck__(instance)
+
         module = sys.modules.get("deep_ep.backends.direct.elastic")
         if module is not None and isinstance(instance, module.EPHandle):
             return True

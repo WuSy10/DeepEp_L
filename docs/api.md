@@ -14,6 +14,8 @@ Modified by Joyce_An 2026
 
 | 对象 | 导入路径 | 用途 |
 | --- | --- | --- |
+| `EPBuffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.ep` | V2.6 通信资源及 dispatch/combine，按[机型](machine_backends.md#选择后端)选择后端 |
+| `get_physical_domain_size`、`get_logical_domain_size` | `deep_ep`、`deep_ep.buffers.ep` | 查询进程组或 `EPBuffer` 的物理域、逻辑域大小 |
 | `ElasticBuffer`、`EPHandle` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.elastic` | V2 通信资源、dispatch/combine 及配对路由信息 |
 | `Buffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
 | `Config` | `deep_ep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
@@ -29,7 +31,7 @@ Mesh+Clos 和 CLOS 共用 `deep_ep.EventHandle`、`deep_ep.EventOverlap`。旧�
 `EventHandle()` 记录当前流；`EventHandle(stream)` 记录指定的同设备 NPU 流。
 事件操作只加载 Torch/torch_npu，不要求加载某个通信后端的原生扩展。
 
-V1 的 `previous_event` 使用 `EventOverlap`，V2 使用 `EventHandle`；统一类型不改变两者的
+V1 的 `previous_event` 使用 `EventOverlap`，V2 和 V2.6 使用 `EventHandle`。统一类型不改变各版本的
 参数约定。`EventOverlap()` / `EventOverlap(None)` 与官方一样允许构造，空包装退出
 `with` 时不等待，显式 `current_stream_wait()` / `wait()` 则触发断言。构造器不对非空
 事件做额外类型限制，等待时调用其 `current_stream_wait()` 方法。
@@ -192,7 +194,7 @@ python tests/clos/source/test_multi_buffer.py \
 
 同一进程可持有配置兼容的多个 Session，不接管外部已初始化的 SHMEM。每个实例的参与 rank 必须遵守相同的通信顺序；构造和销毁由框架按一致顺序协调。通信失败后应结束并重启整个分布式作业。
 
-Mesh+Clos 的两个 Buffer 类都要求 `explicitly_destroy=True`；Global Clos 也建议显式管理生命周期。使用结束后，所有 rank 显式调用 `buffer.destroy()`：先等待通信流完成，再执行 SHMEM 集体清理、释放工作区和关闭 Session。如使用进程组，在 Buffer 销毁后再销毁该组。成功销毁后重复调用不再释放资源，其他运行时操作拒绝使用已关闭的对象。
+Mesh+Clos 的 `Buffer`、`ElasticBuffer` 和 `EPBuffer` 都要求 `explicitly_destroy=True`。Global Clos 也建议显式管理生命周期。使用结束后，所有 rank 显式调用 `buffer.destroy()`，先等待通信流完成，再执行 SHMEM 集体清理、释放工作区和关闭 Session。如使用进程组，在 Buffer 销毁后再销毁该组。成功销毁后重复调用不再释放资源，其他运行时操作拒绝使用已关闭的对象。
 
 Mesh+Clos 忘记销毁时只发出警告并保留资源，不在 Python GC 或解释器退出时发起 collective。Global Clos 的异步在途资源同样不得依赖 GC 释放。局部参数错误或某个 rank 退出也不代表其他 rank 已安全退出，调用方须管理整个作业的超时与终止。
 
@@ -200,7 +202,7 @@ Mesh+Clos 忘记销毁时只发出警告并保留资源，不在 Python GC 或�
 
 ## 流与事件
 
-`get_comm_stream()` 返回真实 NPU 通信流。`Buffer.capture()` 返回 `EventOverlap`，`ElasticBuffer.capture()` 返回 `EventHandle`，均记录当前流的事件。
+`get_comm_stream()` 返回真实 NPU 通信流。`Buffer.capture()` 返回 `EventOverlap`，`ElasticBuffer.capture()` 和 `EPBuffer.capture()` 返回 `EventHandle`，均记录当前流的事件。
 
 `event.current_stream_wait()` 向当前流添加依赖，不等同于 CPU 等待设备完成。读取输出、复用输入或交给另一条流之前，调用方须建立对应依赖。输入的 dtype/contiguous 转换应在 capture 之前完成。
 
@@ -210,9 +212,9 @@ HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出�
 
 ## 接口兼容范围
 
-接口参考固定到 [DeepSeek DeepEP a56d6156](https://github.com/deepseek-ai/DeepEP/tree/a56d6156febcd9976e55adc85b5155bfac9f28f8)。[机器可读契约](../tests/api/api_contract.json)保存所选对象的参数、默认值、参考源码及哈希；它描述经过平台适配的接口，不代表上游全部 API 或行为均受支持。
+V1 和 V2 参考 [DeepEP a56d6156](https://github.com/deepseek-ai/DeepEP/tree/a56d6156febcd9976e55adc85b5155bfac9f28f8)，V2.6 参考 [DeepEP 091d508](https://github.com/deepseek-ai/DeepEP/tree/091d508330867de3e77c00c2c1afda14bb6e1219)。[接口契约](../tests/api/api_contract.json)记录各版本适配后的参数和默认值，不代表支持上游全部功能。
 
-这里保留 V1 Buffer 与旧版 V2 ElasticBuffer，不是升级为官方最新的 EPBuffer/V2.5。
+`EPBuffer` 沿用 V2 的参数别名，暂不支持负载均衡、延迟 epilogue 和 FP32 combine 输出。
 
 容量和开关名称不承诺同名对象属性，也不代表对应通信路径已启用。V1 的 `num_qps_per_rank` 仅接受默认值 24；Elastic 构造接受 `num_allocated_qps=0/6`，HT 调用接受 `num_qps=0/2`，LL 调用只接受 0。QP 不作为所有 DMA 引擎的统一资源计数。
 

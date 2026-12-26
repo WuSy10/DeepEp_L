@@ -51,7 +51,7 @@ SDK 提供方声明源码版本，`scripts/record_shmem_sdk.py` 校验固定头�
 
 ## API 参考来源
 
-公开 EP 接口参考 DeepSeek DeepEP 提交 `a56d6156febcd9976e55adc85b5155bfac9f28f8`，并采用本项目的平台适配命名。所选源文件、签名和 SHA-256 见 [API 契约](../tests/api/api_contract.json)。原始 MIT 版权与许可全文保留在 [deepseek-deepep.LICENSE](deepseek-deepep.LICENSE)。
+V1 和 V2 接口参考 DeepSeek DeepEP 提交 `a56d6156febcd9976e55adc85b5155bfac9f28f8`，V2.6 的 `EPBuffer` 参考提交 `091d508330867de3e77c00c2c1afda14bb6e1219`。各版本均采用本项目的平台适配命名。所选源文件、签名和 SHA-256 见 [API 契约](../tests/api/api_contract.json)。原始 MIT 版权与许可全文保留在 [deepseek-deepep.LICENSE](deepseek-deepep.LICENSE)。
 
 接口参考不包含上游 GPU 通信实现，也不表示本项目支持上游全部 API。具体差异和运行约束见 [API 指南](../docs/api.md)。第三方许可适用于对应来源内容，不替代本项目自身的发行许可。
 

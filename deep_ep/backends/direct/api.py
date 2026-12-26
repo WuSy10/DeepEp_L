@@ -2,6 +2,7 @@
 
 from .buffer import Buffer as SourceBuffer
 from .elastic import ElasticBuffer as SourceElasticBuffer
+from .ep import EPBuffer as SourceEPBuffer
 from ..._compat import keyword_aliases
 
 
@@ -44,5 +45,27 @@ class ElasticBuffer(SourceElasticBuffer):
     )
 
 
+class EPBuffer(SourceEPBuffer):
+    __init__ = keyword_aliases(SourceEPBuffer.__init__, {"num_device_timeout_secs": "num_gpu_timeout_secs"})
+    dispatch = keyword_aliases(
+        SourceEPBuffer.dispatch,
+        {"num_compute_units": "num_sms", "use_aligned_col_major_sf": "use_tma_aligned_col_major_sf"},
+    )
+    combine = keyword_aliases(SourceEPBuffer.combine, {"num_compute_units": "num_sms"})
+    get_theoretical_num_sms = keyword_aliases(
+        SourceEPBuffer.get_theoretical_num_sms,
+        {
+            "scaleup_gbs": "nvlink_gbs",
+            "scaleout_gbs": "rdma_gbs",
+            "compute_unit_read_gbs": "sm_read_gbs",
+            "compute_unit_write_gbs": "sm_write_gbs",
+            "compute_read_gbs": "sm_read_gbs",
+            "compute_write_gbs": "sm_write_gbs",
+        },
+    )
+    get_theoretical_num_compute_units = get_theoretical_num_sms
+    get_theoretical_num_qps = keyword_aliases(SourceEPBuffer.get_theoretical_num_qps, {"num_compute_units": "num_sms"})
+
+
 def buffer_class(name):
-    return {"Buffer": Buffer, "ElasticBuffer": ElasticBuffer}[name]
+    return {"Buffer": Buffer, "ElasticBuffer": ElasticBuffer, "EPBuffer": EPBuffer}[name]

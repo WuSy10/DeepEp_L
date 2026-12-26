@@ -31,6 +31,16 @@ RUNTIME_METHODS = {
     "ElasticBuffer.get_buffer_size_hint",
     "ElasticBuffer.dispatch",
     "ElasticBuffer.combine",
+    "EPBuffer.__init__",
+    "EPBuffer.destroy",
+    "EPBuffer.capture",
+    "EPBuffer.get_comm_stream",
+    "EPBuffer.barrier",
+    "EPBuffer.get_buffer_size_hint",
+    "EPBuffer.get_physical_domain_size",
+    "EPBuffer.get_logical_domain_size",
+    "EPBuffer.dispatch",
+    "EPBuffer.combine",
     "EPHandle.__init__",
 }
 BASELINE = json.loads(Path(__file__).with_name("api_contract.json").read_text(encoding="utf-8"))
@@ -78,9 +88,11 @@ def test_every_declared_operation_fails_before_touching_inputs(name, method):
         for p in inspect.signature(operation).parameters.values()
         if p.default is inspect.Parameter.empty
     ]
-    canonical = "get_theoretical_num_compute_units" if method == "get_theoretical_num_sms" else method
-    if method == "get_low_latency_rdma_size_hint":
-        canonical = "get_low_latency_scaleout_size_hint"
+    canonical = {
+        "ElasticBuffer.get_theoretical_num_sms": "get_theoretical_num_compute_units",
+        "EPBuffer.get_theoretical_num_compute_units": "get_theoretical_num_sms",
+        "Buffer.get_low_latency_rdma_size_hint": "get_low_latency_scaleout_size_hint",
+    }.get(f"{name}.{method}", method)
     with pytest.raises(NotImplementedError, match=rf"{name}\.{canonical} is not implemented"):
         operation(*args)
 
@@ -93,6 +105,7 @@ def test_constructors_cannot_create_usable_objects(name):
         in {
             "Buffer",
             "ElasticBuffer",
+            "EPBuffer",
             "EventHandle",
             "EventOverlap",
             "EPHandle",
@@ -132,10 +145,11 @@ sys.meta_path.insert(0, BlockFramework())
 import deep_ep
 from deep_ep.buffers.legacy import Buffer
 from deep_ep.buffers.elastic import ElasticBuffer, EPHandle
+from deep_ep.buffers.ep import EPBuffer
 from deep_ep.utils.event import EventHandle, EventOverlap
 assert all(getattr(deep_ep, name) is not None for name in deep_ep.__all__)
-for operation in (lambda: Buffer(None), lambda: ElasticBuffer(None), Buffer.capture,
-                  ElasticBuffer.capture):
+for operation in (lambda: Buffer(None), lambda: ElasticBuffer(None), lambda: EPBuffer(None),
+                  Buffer.capture, ElasticBuffer.capture, EPBuffer.capture):
     try:
         operation()
     except NotImplementedError:

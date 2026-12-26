@@ -11,9 +11,22 @@ the extension fail explicitly. See docs/api.md.
 from ._config import Config
 from .buffer import Buffer
 from .buffers.elastic import ElasticBuffer, EPHandle
+from .buffers.ep import EPBuffer, get_logical_domain_size, get_physical_domain_size
 from .utils import EventHandle, EventOverlap
 
-__all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "EventOverlap", "permute", "unpermute"]
+__all__ = [
+    "Buffer",
+    "ElasticBuffer",
+    "EPBuffer",
+    "EPHandle",
+    "Config",
+    "EventHandle",
+    "EventOverlap",
+    "permute",
+    "unpermute",
+    "get_logical_domain_size",
+    "get_physical_domain_size",
+]
 
 
 def __getattr__(name):

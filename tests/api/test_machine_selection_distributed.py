@@ -34,13 +34,13 @@ def _selection_worker(rank, store, result_dir):
         results.append("collective_order_preserved")
         import deep_ep
         from deep_ep import buffer as legacy
-        from deep_ep.buffers import elastic
+        from deep_ep.buffers import elastic, ep
         from deep_ep.backends.direct import api as _clos_adapter
         from deep_ep.backends import mesh_pcie as _card_adapter
 
         # Rank-local legacy arguments must not change the chosen engine or the
         # order of topology collectives. Constructors are CPU-only doubles.
-        elastic.require_native = legacy.require_native = lambda _: None
+        elastic.require_native = legacy.require_native = ep.require_native = lambda _: None
 
         class Engine:
             def __init__(self, *args, **kwargs):
@@ -52,7 +52,7 @@ def _selection_worker(rank, store, result_dir):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(_clos_adapter, "buffer_class", lambda _: Engine)
             patch.setattr(_card_adapter, "buffer_class", lambda _: Engine)
-            for api in (deep_ep.Buffer, deep_ep.ElasticBuffer):
+            for api in (deep_ep.Buffer, deep_ep.ElasticBuffer, deep_ep.EPBuffer):
                 patch.setattr(api.__bases__[0], "__init__", pod_initialize)
                 for kind in ("auto", "mesh_clos", "global_clos", "mesh_pcie"):
                     for old_value in (None, "auto", "mte", "udma", "invalid"):

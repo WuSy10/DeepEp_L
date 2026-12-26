@@ -23,21 +23,27 @@ METHODS = [
 
 
 def test_public_exports_and_type_identity():
-    # The offline contract covers communication objects; the local operators
-    # are project extensions and do not require a communication runtime.
-    assert deep_ep.__all__ == BASELINE["exports"] + ["permute", "unpermute"]
+    # The class contracts exclude standalone operators and topology queries.
+    assert deep_ep.__all__ == BASELINE["exports"] + [
+        "permute",
+        "unpermute",
+        "get_logical_domain_size",
+        "get_physical_domain_size",
+    ]
     from deep_ep import token_layout
+    from deep_ep.buffers import Buffer, ElasticBuffer, EPBuffer, EPHandle, ep
+    from deep_ep.utils import EventHandle, EventOverlap
 
     assert deep_ep.permute is token_layout.permute
     assert deep_ep.unpermute is token_layout.unpermute
+    assert deep_ep.get_logical_domain_size is ep.get_logical_domain_size
+    assert deep_ep.get_physical_domain_size is ep.get_physical_domain_size
     for name, spec in BASELINE["objects"].items():
         assert getattr(deep_ep, name) is getattr(importlib.import_module(spec["module"]), name)
-    from deep_ep.buffers import Buffer, ElasticBuffer, EPHandle
-    from deep_ep.utils import EventHandle, EventOverlap
-
-    assert (Buffer, ElasticBuffer, EPHandle) == (
+    assert (Buffer, ElasticBuffer, EPBuffer, EPHandle) == (
         deep_ep.Buffer,
         deep_ep.ElasticBuffer,
+        deep_ep.EPBuffer,
         deep_ep.EPHandle,
     )
     assert (EventHandle, EventOverlap) == (deep_ep.EventHandle, deep_ep.EventOverlap)
@@ -87,6 +93,9 @@ def test_snapshot_pins_sources_and_partial_implementation():
     }
     assert BASELINE["upstream"]["revision"] == "a56d6156febcd9976e55adc85b5155bfac9f28f8"
     assert all(len(digest) == 64 for digest in BASELINE["upstream"]["sources"].values())
+    ep_upstream = BASELINE["objects"]["EPBuffer"]["upstream"]
+    assert ep_upstream["revision"] == "091d508330867de3e77c00c2c1afda14bb6e1219"
+    assert all(len(digest) == 64 for digest in ep_upstream["sources"].values())
     assert BASELINE["implementation_status"] == "partial_native"
     assert set(BASELINE["exports"]) == set(BASELINE["objects"])
 
@@ -108,6 +117,7 @@ def test_no_variadic_escape_hatch_for_unknown_arguments():
         (deep_ep.Buffer, "allow_mnnvl", "allow_multinode_memory_transport"),
         (deep_ep.Buffer.dispatch, "num_tokens_per_rdma_rank", "num_tokens_per_scaleout_rank"),
         (deep_ep.ElasticBuffer.get_theoretical_num_compute_units, "rdma_gbs", "scaleout_gbs"),
+        (deep_ep.EPBuffer.get_theoretical_num_compute_units, "rdma_gbs", "scaleout_gbs"),
     ],
 )
 def test_signature_publishes_upstream_name_not_compatibility_alias(operation, old, new):

@@ -26,6 +26,7 @@
   "exports": [
     "Buffer",
     "ElasticBuffer",
+    "EPBuffer",
     "EPHandle",
     "Config",
     "EventHandle",
@@ -48,8 +49,7 @@
     }
   ],
   "deferred_exports": {
-    "topk_idx_t": "Requires the native build's index-width choice; no dtype alias is fabricated.",
-    "module_level_topology_queries": "Only ElasticBuffer topology methods are exposed."
+    "topk_idx_t": "Requires the native build's index-width choice; no dtype alias is fabricated."
   },
   "excluded_scope": [
     "Engram",
@@ -116,6 +116,40 @@
       "weights": "[T,K] or None",
       "weight_semantics": "HT returns independent FP32 route values without multiplying x; LL applies the saved source weights and returns no weights."
     },
+    "EPBuffer.dispatch": {
+      "returns": [
+        "recv_x",
+        "recv_topk_idx",
+        "recv_topk_weights",
+        "handle",
+        "event"
+      ],
+      "unexpanded": {
+        "supported": true,
+        "machine_types": [
+          "global_clos",
+          "mesh_pcie"
+        ],
+        "x": "[N,H]",
+        "topk_idx": "[N,K]",
+        "weights": "[N,K] or None"
+      },
+      "expanded": {
+        "x": "[R,H]",
+        "topk_idx": null,
+        "weights": "[R] or None"
+      }
+    },
+    "EPBuffer.combine": {
+      "returns": [
+        "combined_x",
+        "combined_topk_weights",
+        "event"
+      ],
+      "x": "[T,H]",
+      "weights": "[T,K] or None",
+      "weight_semantics": "Direct and Mesh+Clos HT return route weights separately. Mesh+Clos LL applies saved source weights and returns no weights."
+    },
     "EPHandle": {
       "caller_fields": [
         "do_expand",
@@ -155,6 +189,7 @@
     "events": {
       "Buffer.capture": "EventOverlap",
       "ElasticBuffer.capture": "EventHandle",
+      "EPBuffer.capture": "EventHandle",
       "rule": "Normalize only EventOverlap wrappers; never unwrap EventHandle a second time."
     }
   },
@@ -1226,6 +1261,521 @@
               "name": "sm_write_gbs",
               "kind": "POSITIONAL_OR_KEYWORD",
               "default": 50
+            }
+          ]
+        }
+      }
+    },
+    "EPBuffer": {
+      "module": "deep_ep.buffers.ep",
+      "source": "deep_ep/buffers/ep.py",
+      "upstream": {
+        "repository": "https://github.com/deepseek-ai/DeepEP",
+        "revision": "091d508330867de3e77c00c2c1afda14bb6e1219",
+        "sources": {
+          "deep_ep/buffers/ep.py": "0400cd449df05004c4373ce8871fb18ba90402a32ff853ec497776ffbb3f7fa7",
+          "deep_ep/buffers/base.py": "17e6d1558506839687f6575fb0986f1e3ea110fa0ae1fdcebb10951cea558150",
+          "deep_ep/comm/barrier.py": "706bef512337081368cde7774061766142ed27c06e7f133850bb17643e94a0ef",
+          "deep_ep/comm/stream.py": "b71e6e6b8f842b6b50b5a0f5928867eca51f7ee7cc2e5a66e8d8ba1d22423719",
+          "deep_ep/comm/handle.py": "24f555020247b35848f6548a8eb6ea968b45dfdbc7013a21ba0052f83d26f7c4"
+        }
+      },
+      "methods": {
+        "__init__": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "group",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_bytes",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_max_tokens_per_rank",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "hidden",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "num_topk",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "use_fp8_dispatch",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "lb_allocation_plan_or_num_bytes",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "deterministic",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "allow_hybrid_mode",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "allow_multiple_reduction",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "prefer_overlap_with_compute",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "sl_idx",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_allocated_qps",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "num_cpu_timeout_secs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 300
+            },
+            {
+              "name": "num_gpu_timeout_secs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 100
+            },
+            {
+              "name": "explicitly_destroy",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            }
+          ]
+        },
+        "destroy": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "get_buffer_size_hint": {
+          "kind": "staticmethod",
+          "parameters": [
+            {
+              "name": "group",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_max_tokens_per_rank",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "hidden",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_topk",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "use_fp8_dispatch",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "allow_hybrid_mode",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "allow_multiple_reduction",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "machine_type",
+              "kind": "KEYWORD_ONLY",
+              "default": "auto"
+            },
+            {
+              "name": "rootinfo_path",
+              "kind": "KEYWORD_ONLY",
+              "default": null
+            }
+          ]
+        },
+        "barrier": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "wait_comm_stream",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "with_cpu_sync",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "sequential",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": true
+            },
+            {
+              "name": "context_idx",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            }
+          ]
+        },
+        "capture": {
+          "kind": "staticmethod",
+          "parameters": []
+        },
+        "get_comm_stream": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "get_physical_domain_size": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "get_logical_domain_size": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "allow_hybrid_mode",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            }
+          ]
+        },
+        "get_theoretical_num_sms": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_experts",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_topk",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_scaleout_topk",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "rdma_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "nvlink_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "sm_read_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "sm_write_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            }
+          ]
+        },
+        "get_theoretical_num_compute_units": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_experts",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_topk",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_scaleout_topk",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "rdma_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "nvlink_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "sm_read_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "sm_write_gbs",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            }
+          ]
+        },
+        "get_theoretical_num_qps": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "num_sms",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "dispatch": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "x",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "topk_idx",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "topk_weights",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "cumulative_local_expert_recv_stats",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_experts",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_max_tokens_per_rank",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "expert_alignment",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_sms",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "num_qps",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "previous_event",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "async_with_compute_stream",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "allocate_on_comm_stream",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "handle",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "do_handle_copy",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "do_cpu_sync",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "do_expand",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "do_zero_padding",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "use_tma_aligned_col_major_sf",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "defer_epilogue",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            }
+          ]
+        },
+        "combine": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "x",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "handle",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            },
+            {
+              "name": "topk_weights",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "bias",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "num_sms",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "num_qps",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": 0
+            },
+            {
+              "name": "previous_event",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
+            },
+            {
+              "name": "async_with_compute_stream",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "allocate_on_comm_stream",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "defer_epilogue",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            },
+            {
+              "name": "use_fp32_output",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": false
+            }
+          ]
+        },
+        "abort_host_wait": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "abort_local": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
+            }
+          ]
+        },
+        "reinitialize": {
+          "kind": "method",
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD"
             }
           ]
         }
